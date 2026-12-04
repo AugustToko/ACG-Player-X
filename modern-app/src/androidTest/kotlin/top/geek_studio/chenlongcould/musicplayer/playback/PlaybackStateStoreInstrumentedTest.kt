@@ -1,10 +1,13 @@
 package top.geek_studio.chenlongcould.musicplayer.playback
 
 import android.content.Context
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.MediumTest
 import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,6 +18,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import top.geek_studio.chenlongcould.musicplayer.model.MEDIA_EXTRA_CONTENT_URI
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
 
 @RunWith(AndroidJUnit4::class)
 @MediumTest
@@ -90,6 +94,73 @@ class PlaybackStateStoreInstrumentedTest {
 
         assertTrue(store.savePosition(PlaybackPositionSnapshot(1, 22_000L, Player.REPEAT_MODE_ALL, false, 1.5f)))
         assertEquals(1.5f, requireNotNull(PlaybackStateStore(context).restore()).playbackSpeed, 0f)
+    }
+
+    @Test
+    fun queueSnapshotRestoresSelectedOccurrenceAfterSkippingATemporaryItem() {
+        val track = SourceTrack(
+            sourceId = "c97e8bbb-c7f9-4eb3-90f4-0e563d55292c",
+            id = "repeat",
+            title = "First occurrence",
+            artist = "Artist",
+            album = "Album",
+            durationMs = 180_000L,
+        )
+        val localArt = "content://test/artwork/42"
+        val signedArt = "https://example.test/cover.jpg?sig=ephemeral"
+        val queue = listOf(
+            track.copy(artworkUrl = localArt).toMediaItem(),
+            MediaItem.fromUri("content://test/non-persistable"),
+            track.copy(title = "Selected occurrence", artworkUrl = signedArt).toMediaItem(),
+            track.copy(id = "next", title = "Following song").toMediaItem(),
+        )
+        lateinit var captured: CapturedPlaybackQueue
+        var seekedPosition: PlaybackPositionSnapshot? = null
+        var temporaryPosition: PlaybackPositionSnapshot? = null
+        var replacedPosition: PlaybackPositionSnapshot? = null
+        lateinit var temporarySnapshot: PlaybackQueueSnapshot
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val player = ExoPlayer.Builder(context).build()
+            try {
+                player.setMediaItems(queue, 2, 21_500L)
+                captured = player.captureQueueSnapshot()
+                player.seekTo(2, 32_500L)
+                seekedPosition = captured.positions.capture(player)
+
+                player.seekTo(1, 8_000L)
+                temporaryPosition = captured.positions.capture(player)
+                temporarySnapshot = player.captureQueueSnapshot().snapshot
+
+                player.setMediaItems(queue.reversed(), 0, 6_000L)
+                replacedPosition = captured.positions.capture(player)
+            } finally {
+                player.release()
+            }
+        }
+
+        val store = PlaybackStateStore(context)
+        assertTrue(store.saveQueue(captured.snapshot))
+        val preferences = context.getSharedPreferences(PLAYBACK_PREFERENCES_NAME, Context.MODE_PRIVATE)
+        val onDisk = JSONArray(requireNotNull(preferences.getString(QUEUE_KEY, null)))
+        assertEquals(localArt, onDisk.getJSONObject(0).optString("artwork_uri"))
+        assertFalse(onDisk.getJSONObject(1).has("artwork_uri"))
+        assertEquals(1, captured.snapshot.currentIndex)
+        assertEquals(21_500L, captured.snapshot.positionMs)
+        assertNull(temporaryPosition)
+        assertEquals(0L, temporarySnapshot.positionMs)
+        assertNull(replacedPosition)
+        assertTrue(store.savePosition(requireNotNull(seekedPosition)))
+
+        // Older releases saved remote artwork. A restore must not issue another request for it.
+        onDisk.getJSONObject(1).put("artwork_uri", signedArt)
+        assertTrue(preferences.edit().putString(QUEUE_KEY, onDisk.toString()).commit())
+        val restored = requireNotNull(PlaybackStateStore(context).restore())
+        assertEquals(listOf(track.mediaId, track.mediaId, queue.last().mediaId), restored.mediaItems.map { it.mediaId })
+        assertEquals(1, restored.currentIndex)
+        assertEquals(localArt, restored.mediaItems[0].mediaMetadata.artworkUri.toString())
+        assertNull(restored.mediaItems[restored.currentIndex].mediaMetadata.artworkUri)
+        assertEquals("Selected occurrence", restored.mediaItems[restored.currentIndex].mediaMetadata.title?.toString())
+        assertEquals(32_500L, restored.positionMs)
     }
 
     @Test

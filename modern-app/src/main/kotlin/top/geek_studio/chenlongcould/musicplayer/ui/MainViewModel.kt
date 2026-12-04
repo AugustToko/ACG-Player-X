@@ -369,8 +369,12 @@ class MainViewModel(
     }
 
     fun playSourceTrack(track: SourceTrack, queue: List<SourceTrack>) {
-        val tracks = queue.ifEmpty { listOf(track) }
-        playerConnection.playMediaItems(tracks.map(SourceTrack::toMediaItem), tracks.indexOfFirst { it.mediaId == track.mediaId })
+        val index = queue.indexOfFirst { it.sourceId == track.sourceId && it.id == track.id }
+        if (index >= 0) {
+            playerConnection.playMediaItems(queue.map(SourceTrack::toMediaItem), index)
+        } else {
+            playerConnection.playMediaItems(listOf(track.toMediaItem()))
+        }
         navigateTo(AppDestination.NOW_PLAYING)
     }
 

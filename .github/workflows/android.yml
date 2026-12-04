@@ -42,6 +42,13 @@ jobs:
           :app:assembleDebug
           :app:assembleDebugAndroidTest
           :benchmark:assembleBenchmarkBenchmark
+      - name: Upload installable debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ACG-Player-X-debug
+          path: modern-app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload build identity and test reports
         if: always()
         uses: actions/upload-artifact@v7
@@ -129,7 +136,12 @@ jobs:
         run: >-
           ./gradlew --no-daemon --info
           :benchmark:pixel2Api35BenchmarkBenchmarkAndroidTest
-          -Pandroid.testInstrumentationRunnerArguments.class=top.geek_studio.chenlongcould.musicplayer.benchmark.PlaybackProcessRecoveryTest,top.geek_studio.chenlongcould.musicplayer.benchmark.StartupBenchmark,top.geek_studio.chenlongcould.musicplayer.benchmark.SettingsScrollBenchmark,top.geek_studio.chenlongcould.musicplayer.benchmark.LargeLibraryScrollBenchmark
+          -Pandroid.testInstrumentationRunnerArguments.notClass=top.geek_studio.chenlongcould.musicplayer.benchmark.BaselineProfileGenerator
+      - name: Verify recovery tests and benchmark measurements
+        run: >-
+          python3 tools/verify_benchmark_results.py
+          benchmark/build/outputs/androidTest-results/managedDevice/benchmarkbenchmark/pixel2Api35
+          benchmark/build/outputs/managed_device_android_test_additional_output/benchmarkbenchmark/pixel2Api35
       - name: Upload profiles and benchmark reports
         if: always()
         uses: actions/upload-artifact@v7

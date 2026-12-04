@@ -41,6 +41,7 @@ class PlaybackService : MediaSessionService() {
     private lateinit var playbackWidgetStateStore: PlaybackWidgetStateStore
     private lateinit var libraryStateRepository: LibraryStateRepository
     private var mediaSession: MediaSession? = null
+    private var committedPositions: PersistedQueuePositions? = null
     private var queueSaveJob: Job? = null
     private var positionSaveJob: Job? = null
     private var widgetUpdateJob: Job? = null
@@ -143,7 +144,7 @@ class PlaybackService : MediaSessionService() {
     ): MediaSession? = mediaSession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        playbackStateStore.savePositionAsync(player.capturePositionSnapshot())
+        persistPosition(lifecycleWrites)
         requestPlaybackAnalyticsSample()
         super.onTaskRemoved(rootIntent)
     }
@@ -153,7 +154,7 @@ class PlaybackService : MediaSessionService() {
         positionSaveJob?.cancel()
         widgetUpdateJob?.cancel()
         analyticsLoopJob?.cancel()
-        playbackStateStore.savePositionAsync(player.capturePositionSnapshot())
+        persistPosition(lifecycleWrites)
         playbackWidgetStateStore.write(
             player.toPlaybackWidgetState().copy(isPlaying = false),
         )
@@ -168,7 +169,7 @@ class PlaybackService : MediaSessionService() {
     private fun restorePlaybackState() {
         serviceScope.launch {
             val restored =
-                withContext(Dispatchers.IO) {
+                withContext(persistenceDispatcher) {
                     playbackStateStore.restore()
                 } ?: return@launch
 
@@ -190,34 +191,34 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun persistQueue() {
+        committedPositions = null
+        positionSaveJob?.cancel()
         queueSaveJob?.cancel()
         queueSaveJob =
             serviceScope.launch {
                 delay(QUEUE_SAVE_DEBOUNCE_MS)
                 // Capture after the debounce so rapid repeat/shuffle changes cannot be overwritten
                 // by the stale state that existed when the timeline event first arrived.
-                val snapshot = player.captureQueueSnapshot()
+                val captured = player.captureQueueSnapshot()
                 val queuePersisted =
-                    withContext(Dispatchers.IO) {
-                        playbackStateStore.saveQueue(snapshot)
+                    withContext(persistenceDispatcher) {
+                        playbackStateStore.saveQueue(captured.snapshot)
                     }
                 // Capture once more after the durable queue write. This closes the small window in
                 // which playback modes can change while SharedPreferences is committing the queue.
                 if (queuePersisted) {
+                    committedPositions = captured.positions
                     persistPosition()
                 }
             }
     }
 
-    private fun persistPosition() {
-        val snapshot = player.capturePositionSnapshot()
+    private fun persistPosition(scope: CoroutineScope = serviceScope) {
+        val snapshot = committedPositions?.capture(player) ?: return
         positionSaveJob?.cancel()
-        positionSaveJob =
-            serviceScope.launch {
-                withContext(Dispatchers.IO) {
-                    playbackStateStore.savePosition(snapshot)
-                }
-            }
+        positionSaveJob = scope.launch(persistenceDispatcher) {
+            playbackStateStore.savePosition(snapshot)
+        }
     }
 
     private fun publishWidgetState() {
@@ -321,6 +322,9 @@ class PlaybackService : MediaSessionService() {
     }
 
     private companion object {
+        // Keep final writes ordered with restores when Android recreates the service.
+        val persistenceDispatcher = Dispatchers.IO.limitedParallelism(1)
+        val lifecycleWrites = CoroutineScope(persistenceDispatcher)
         const val QUEUE_SAVE_DEBOUNCE_MS = 300L
         const val WIDGET_UPDATE_DEBOUNCE_MS = 180L
         const val POSITION_SAVE_INTERVAL_MS = 5_000L

@@ -26,8 +26,9 @@ data class SourceTrack(
     val durationMs: Long,
     val artworkUrl: String? = null,
 ) {
-    val locator: String get() = SourceLocator(sourceId, id).uri
-    val mediaId: String get() = SourceLocator(sourceId, id).mediaId
+    private val identity = SourceLocator(sourceId, id)
+    val locator: String get() = identity.uri
+    val mediaId: String = identity.mediaId
 }
 
 data class SourcePage(val tracks: List<SourceTrack>, val hasMore: Boolean)

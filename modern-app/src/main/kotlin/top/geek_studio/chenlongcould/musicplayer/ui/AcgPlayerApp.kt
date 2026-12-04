@@ -28,7 +28,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -421,6 +423,7 @@ private fun AppContent(
     onExportPlaylist: (UserPlaylist) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val sourcePageState = rememberSaveableStateHolder()
     if (playlistsVisible) {
         Column(modifier.fillMaxSize()) {
             PlaylistTransferBar(
@@ -480,6 +483,7 @@ private fun AppContent(
         }
     } else {
         DestinationContent(
+            sourcePageState = sourcePageState,
             destination = destination,
             state = state,
             viewModel = viewModel,
@@ -496,6 +500,7 @@ private fun AppContent(
 
 @Composable
 private fun DestinationContent(
+    sourcePageState: SaveableStateHolder,
     destination: AppDestination,
     state: MainUiState,
     viewModel: MainViewModel,
@@ -532,13 +537,15 @@ private fun DestinationContent(
         AppDestination.SOURCES -> {
             val sourcesViewModel: SourcesViewModel = viewModel()
             val sourcesState by sourcesViewModel.uiState.collectAsStateWithLifecycle()
-            SourcesScreen(
-                state = sourcesState,
-                viewModel = sourcesViewModel,
-                onPlay = viewModel::playSourceTrack,
-                onEnqueue = viewModel::enqueueSourceTrack,
-                modifier = modifier,
-            )
+            sourcePageState.SaveableStateProvider(AppDestination.SOURCES.name) {
+                SourcesScreen(
+                    state = sourcesState,
+                    viewModel = sourcesViewModel,
+                    onPlay = viewModel::playSourceTrack,
+                    onEnqueue = viewModel::enqueueSourceTrack,
+                    modifier = modifier,
+                )
+            }
         }
 
         AppDestination.NOW_PLAYING -> {

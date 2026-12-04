@@ -1,9 +1,12 @@
 package top.geek_studio.chenlongcould.musicplayer.sources
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import java.net.URI
 import java.util.LinkedHashMap
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -25,9 +28,12 @@ private val Context.musicSourcesDataStore by preferencesDataStore(name = "acg_mu
  * User-configured services only. No public proxy, account cookie, downloaded script or embedded
  * provider implementation is installed. A second instance in PlaybackService shares the DataStore.
  */
-class SourceRepository(context: Context) {
-    private val dataStore = context.applicationContext.musicSourcesDataStore
-    private val http = SourceHttpClient()
+class SourceRepository internal constructor(
+    private val dataStore: DataStore<Preferences>,
+    private val getJson: suspend (URI) -> JSONObject,
+) {
+    constructor(context: Context) : this(context.applicationContext.musicSourcesDataStore, SourceHttpClient()::getJson)
+
     private val catalogMutex = Mutex()
     private val catalogs = LinkedHashMap<String, CachedCatalog>(4, 0.75f, true)
 
@@ -178,7 +184,7 @@ class SourceRepository(context: Context) {
     }
 
     private suspend fun neteaseRequest(source: MusicSource, route: String, parameters: Map<String, String>): JSONObject {
-        val response = http.getJson(sourceEndpoint(source, route, parameters))
+        val response = getJson(sourceEndpoint(source, route, parameters))
         if (response.optInt("code", -1) != 200) {
             throw SourceException(
                 SourceErrorKind.PROTOCOL,
@@ -249,7 +255,7 @@ class SourceRepository(context: Context) {
                     ?.let { return it.catalog }
             }
         }
-        val result = decodeCatalog(source.id, http.getJson(requireHttpsUri(source.baseUrl, allowQuery = false)))
+        val result = decodeCatalog(source.id, getJson(requireHttpsUri(source.baseUrl, allowQuery = false)))
         catalogMutex.withLock {
             catalogs[source.id] = CachedCatalog(source.baseUrl, System.nanoTime(), result)
             while (catalogs.size > MAX_CACHED_CATALOGS) catalogs.remove(catalogs.keys.first())

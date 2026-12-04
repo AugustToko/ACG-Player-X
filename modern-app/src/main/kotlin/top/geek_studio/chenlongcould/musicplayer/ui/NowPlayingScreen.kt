@@ -47,6 +47,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
 import top.geek_studio.chenlongcould.musicplayer.lyrics.LyricsUiState
 import top.geek_studio.chenlongcould.musicplayer.lyrics.activeLyricIndex
 import top.geek_studio.chenlongcould.musicplayer.lyrics.effectiveTimestampMs
@@ -100,12 +104,25 @@ fun NowPlayingScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = playback.album.ifBlank { if (playback.mediaUri?.scheme == "acg-source") "在线音乐" else "本地音乐" },
+                        text = playback.album.ifBlank { if (playback.mediaUri?.scheme == SourceLocator.SCHEME) "在线音乐" else "本地音乐" },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            },
+            actions = {
+                if (playback.mediaUri?.scheme == SourceLocator.SCHEME) {
+                    val locator = remember(playback.mediaUri, playback.mediaId) {
+                        SourceLocator.parse(playback.mediaUri.toString())?.takeIf { it.mediaId == playback.mediaId }
+                    }
+                    if (locator != null) {
+                        PlayingSourceFavorite(
+                            locator, playback.title, playback.artist, playback.album,
+                            if (playback.isPreview) 0L else playback.durationMs.coerceAtLeast(0L),
+                        )
+                    }
                 }
             },
         )
@@ -171,6 +188,36 @@ fun NowPlayingScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun PlayingSourceFavorite(locator: SourceLocator, title: String, artist: String, album: String, durationMs: Long) {
+    val sources: SourcesViewModel = viewModel()
+    val state by sources.uiState.collectAsStateWithLifecycle()
+    val mediaId = locator.mediaId
+    val error = state.savedError
+    var showError by remember(locator) { mutableStateOf(false) }
+    if (error == null) {
+        SourceFavoriteButton(
+            title = title,
+            isFavorite = mediaId in state.savedIds,
+            favoriteEnabled = state.savedReady && mediaId !in state.pendingFavoriteIds,
+            onSetFavorite = { favorite ->
+                sources.setFavorite(SourceTrack(locator.sourceId, locator.trackId, title, artist, album, durationMs), favorite)
+            },
+        )
+    } else {
+        TextButton(onClick = { showError = true }) { Text("收藏异常") }
+        if (showError) AlertDialog(
+            onDismissRequest = { showError = false },
+            title = { Text("在线收藏") },
+            text = { Text(error) },
+            confirmButton = {
+                TextButton(onClick = { showError = false; sources.reloadFavorites() }) { Text("重新读取") }
+            },
+            dismissButton = { TextButton(onClick = { showError = false }) { Text("关闭") } },
+        )
     }
 }
 
@@ -313,7 +360,7 @@ private fun CoverPane(
                 )
                 StatusLine(
                     label = "音频来源",
-                    value = if (playback.mediaUri?.scheme == "acg-source") "在线音乐源" else "本地音乐库",
+                    value = if (playback.mediaUri?.scheme == SourceLocator.SCHEME) "在线音乐源" else "本地音乐库",
                 )
                 StatusLine(
                     label = "播放队列",

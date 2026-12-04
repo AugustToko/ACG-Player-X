@@ -4,20 +4,28 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.geek_studio.chenlongcould.musicplayer.sources.MusicSource
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceException
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceFavoritesRepository
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceRepository
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceType
 
 data class SourcesUiState(
     val sources: List<MusicSource> = emptyList(),
+    val savedTracks: List<SourceTrack> = emptyList(),
+    val savedIds: Set<String> = emptySet(),
+    val savedReady: Boolean = false,
+    val savedError: String? = null,
+    val pendingFavoriteIds: Set<String> = emptySet(),
     val isReadingSources: Boolean = true,
     val configurationError: String? = null,
     val selectedSourceId: String? = null,
@@ -41,14 +49,58 @@ data class SourcesUiState(
 
 class SourcesViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = SourceRepository(application)
+    private val favorites = SourceFavoritesRepository(application)
     private val _uiState = MutableStateFlow(SourcesUiState())
     val uiState = _uiState.asStateFlow()
     private var sourcesJob: Job? = null
+    private var favoritesJob: Job? = null
     private var searchJob: Job? = null
     private var requestGeneration = 0L
     private var nextOffset = 0
 
-    init { reloadSources() }
+    init {
+        reloadSources()
+        reloadFavorites()
+    }
+
+    fun reloadFavorites() {
+        favoritesJob?.cancel()
+        _uiState.update { it.copy(savedReady = false, savedError = null) }
+        favoritesJob = viewModelScope.launch {
+            try {
+                favorites.tracks.collect { tracks ->
+                    val ids = withContext(Dispatchers.Default) {
+                        tracks.mapTo(HashSet(tracks.size), SourceTrack::mediaId)
+                    }
+                    _uiState.update { it.copy(savedTracks = tracks, savedIds = ids, savedReady = true) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                _uiState.update {
+                    it.copy(savedReady = false, savedError = safeMessage(failure, "在线收藏读取失败"))
+                }
+            }
+        }
+    }
+
+    fun setFavorite(track: SourceTrack, favorite: Boolean) {
+        val id = track.mediaId
+        val state = _uiState.value
+        if (!state.savedReady || id in state.pendingFavoriteIds || (id in state.savedIds) == favorite) return
+        _uiState.update { it.copy(pendingFavoriteIds = it.pendingFavoriteIds + id, savedError = null) }
+        viewModelScope.launch {
+            try {
+                favorites.setFavorite(track, favorite)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                _uiState.update { it.copy(savedError = safeMessage(failure, "在线收藏保存失败")) }
+            } finally {
+                _uiState.update { it.copy(pendingFavoriteIds = it.pendingFavoriteIds - id) }
+            }
+        }
+    }
 
     fun reloadSources() {
         sourcesJob?.cancel()
@@ -179,8 +231,6 @@ class SourcesViewModel(application: Application) : AndroidViewModel(application)
 
     fun test(source: MusicSource) =
         mutate(source.id, "${source.name}：接口可用，具体曲目的播放权限以返回结果为准") { repository.test(source.id) }
-
-    fun showNotice(message: String) { _uiState.update { it.copy(notice = message) } }
 
     private fun mutate(id: String, message: String, operation: suspend () -> Unit) {
         if (_uiState.value.busySourceId != null) return

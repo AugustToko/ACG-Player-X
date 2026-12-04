@@ -40,10 +40,20 @@ android {
     }
 }
 
+androidComponents.finalizeDsl { extension ->
+    // AndroidX creates this test variant with a release fallback. The app's benchmark
+    // build is signed and contains the media provider used by the 10k and recovery tests.
+    extension.buildTypes.getByName("benchmarkBenchmark").matchingFallbacks.apply {
+        clear()
+        add("benchmark")
+    }
+}
+
 baselineProfile {
     managedDevices.clear()
     managedDevices += "pixel2Api35"
     useConnectedDevices = false
+    skipBenchmarksOnEmulator = false
 }
 
 dependencies {
