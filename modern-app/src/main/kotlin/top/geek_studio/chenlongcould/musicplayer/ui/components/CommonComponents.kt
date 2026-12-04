@@ -22,12 +22,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.testTag
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -150,6 +153,7 @@ fun MiniPlayer(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun PlaybackControls(
     playback: PlaybackUiState,
@@ -167,7 +171,7 @@ fun PlaybackControls(
         else -> "顺序"
     }
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().semantics { testTagsAsResourceId = true },
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -175,6 +179,7 @@ fun PlaybackControls(
             glyph = PlayerGlyph.SHUFFLE,
             label = "随机",
             description = "随机播放",
+            tag = "playback_shuffle",
             active = playback.shuffleEnabled,
             onClick = onShuffle,
         )
@@ -202,6 +207,7 @@ fun PlaybackControls(
             glyph = PlayerGlyph.REPEAT,
             label = repeatLabel,
             description = "切换循环模式",
+            tag = "playback_repeat",
             active = playback.repeatMode != Player.REPEAT_MODE_OFF,
             onClick = onRepeat,
         )
@@ -213,6 +219,7 @@ private fun ModeButton(
     glyph: PlayerGlyph,
     label: String,
     description: String,
+    tag: String,
     active: Boolean,
     onClick: () -> Unit,
 ) {
@@ -224,6 +231,7 @@ private fun ModeButton(
                 .clickable(onClick = onClick)
                 .size(56.dp)
                 .semantics {
+                    testTag = tag
                     contentDescription = description
                     stateDescription = if (glyph == PlayerGlyph.SHUFFLE) {
                         if (active) "已开启" else "已关闭"
