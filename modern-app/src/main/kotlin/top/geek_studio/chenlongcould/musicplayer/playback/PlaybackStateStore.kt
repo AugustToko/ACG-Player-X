@@ -28,6 +28,7 @@ data class PlaybackQueueSnapshot(
     val positionMs: Long,
     val repeatMode: Int,
     val shuffleEnabled: Boolean,
+    val playbackSpeed: Float = 1f,
 )
 
 data class PlaybackPositionSnapshot(
@@ -35,6 +36,7 @@ data class PlaybackPositionSnapshot(
     val positionMs: Long,
     val repeatMode: Int,
     val shuffleEnabled: Boolean,
+    val playbackSpeed: Float = 1f,
 )
 
 data class RestoredPlaybackState(
@@ -43,6 +45,7 @@ data class RestoredPlaybackState(
     val positionMs: Long,
     val repeatMode: Int,
     val shuffleEnabled: Boolean,
+    val playbackSpeed: Float = 1f,
 )
 
 class PlaybackStateStore(
@@ -82,6 +85,7 @@ class PlaybackStateStore(
             .putLong(KEY_POSITION_MS, snapshot.positionMs)
             .putInt(KEY_REPEAT_MODE, snapshot.repeatMode)
             .putBoolean(KEY_SHUFFLE_ENABLED, snapshot.shuffleEnabled)
+            .putFloat(KEY_PLAYBACK_SPEED, snapshot.playbackSpeed)
             .commit()
     }
 
@@ -94,6 +98,7 @@ class PlaybackStateStore(
             .putLong(KEY_POSITION_MS, snapshot.positionMs)
             .putInt(KEY_REPEAT_MODE, snapshot.repeatMode)
             .putBoolean(KEY_SHUFFLE_ENABLED, snapshot.shuffleEnabled)
+            .putFloat(KEY_PLAYBACK_SPEED, snapshot.playbackSpeed)
             .commit()
     }
 
@@ -109,6 +114,7 @@ class PlaybackStateStore(
             .putLong(KEY_POSITION_MS, snapshot.positionMs)
             .putInt(KEY_REPEAT_MODE, snapshot.repeatMode)
             .putBoolean(KEY_SHUFFLE_ENABLED, snapshot.shuffleEnabled)
+            .putFloat(KEY_PLAYBACK_SPEED, snapshot.playbackSpeed)
             .apply()
     }
 
@@ -179,6 +185,8 @@ class PlaybackStateStore(
             positionMs = preferences.getLong(KEY_POSITION_MS, 0L).coerceAtLeast(0L),
             repeatMode = repeatMode,
             shuffleEnabled = preferences.getBoolean(KEY_SHUFFLE_ENABLED, false),
+            playbackSpeed = preferences.getFloat(KEY_PLAYBACK_SPEED, 1f)
+                .takeIf { it.isFinite() && it in 0.5f..2f } ?: 1f,
         )
     }
 
@@ -191,6 +199,7 @@ class PlaybackStateStore(
         const val KEY_POSITION_MS = "position_ms"
         const val KEY_REPEAT_MODE = "repeat_mode"
         const val KEY_SHUFFLE_ENABLED = "shuffle_enabled"
+        const val KEY_PLAYBACK_SPEED = "playback_speed"
 
         const val KEY_MEDIA_ID = "media_id"
         const val KEY_CONTENT_URI = "content_uri"
@@ -239,6 +248,7 @@ fun Player.captureQueueSnapshot(): PlaybackQueueSnapshot {
         positionMs = currentPosition.coerceAtLeast(0L),
         repeatMode = repeatMode,
         shuffleEnabled = shuffleModeEnabled,
+        playbackSpeed = playbackParameters.speed,
     )
 }
 
@@ -248,4 +258,5 @@ fun Player.capturePositionSnapshot(): PlaybackPositionSnapshot =
         positionMs = currentPosition.coerceAtLeast(0L),
         repeatMode = repeatMode,
         shuffleEnabled = shuffleModeEnabled,
+        playbackSpeed = playbackParameters.speed,
     )

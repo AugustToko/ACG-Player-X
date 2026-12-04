@@ -83,6 +83,8 @@ fun NowPlayingScreen(
     onMoveQueueItem: (Int, Int) -> Unit,
     onRemoveQueueItem: (Int) -> Unit,
     onClearQueue: () -> Unit,
+    onRetry: () -> Unit = {},
+    onPlaybackSpeedChange: (Float) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedPane by rememberSaveable { mutableStateOf(PlayerPane.COVER) }
@@ -98,7 +100,7 @@ fun NowPlayingScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = playback.album.ifBlank { "本地音乐" },
+                        text = playback.album.ifBlank { if (playback.mediaUri?.scheme == "acg-source") "在线音乐" else "本地音乐" },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -112,6 +114,21 @@ fun NowPlayingScreen(
             EmptyPlayer()
             return
         }
+
+        playback.errorMessage?.let { message ->
+            Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = onRetry) { Text("重试播放") }
+                }
+            }
+        }
+        if (playback.isPreview) Text(
+            "当前播放的是试听片段，完整播放取决于音乐服务的授权",
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall,
+        )
 
         PlayerPaneSelector(
             selected = selectedPane,
@@ -128,6 +145,7 @@ fun NowPlayingScreen(
                     onNext = onNext,
                     onShuffle = onShuffle,
                     onRepeat = onRepeat,
+                    onPlaybackSpeedChange = onPlaybackSpeedChange,
                 )
             }
 
@@ -197,6 +215,7 @@ private fun CoverPane(
     onNext: () -> Unit,
     onShuffle: () -> Unit,
     onRepeat: () -> Unit,
+    onPlaybackSpeedChange: (Float) -> Unit,
 ) {
     Column(
         modifier =
@@ -259,6 +278,19 @@ private fun CoverPane(
             onRepeat = onRepeat,
         )
 
+        if (playback.isBuffering) Row(Modifier.padding(top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Text("正在缓冲…", style = MaterialTheme.typography.labelMedium)
+        }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
+                FilterChip(selected = playback.playbackSpeed == speed, onClick = { onPlaybackSpeedChange(speed) },
+                    label = { Text(if (speed == 1f) "标准速度" else "${speed}×") })
+            }
+        }
+
         Spacer(Modifier.height(30.dp))
         HorizontalDivider()
         Spacer(Modifier.height(22.dp))
@@ -280,8 +312,8 @@ private fun CoverPane(
                     fontWeight = FontWeight.Bold,
                 )
                 StatusLine(
-                    label = "媒体会话",
-                    value = if (playback.isConnected) "已连接" else "正在连接",
+                    label = "音频来源",
+                    value = if (playback.mediaUri?.scheme == "acg-source") "在线音乐源" else "本地音乐库",
                 )
                 StatusLine(
                     label = "播放队列",

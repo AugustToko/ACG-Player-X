@@ -2,7 +2,6 @@ package top.geek_studio.chenlongcould.musicplayer.ui
 
 import android.net.Uri
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,30 +14,42 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -47,11 +58,14 @@ import androidx.compose.ui.unit.dp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.geek_studio.chenlongcould.musicplayer.data.displayMusicFolderPath
 import top.geek_studio.chenlongcould.musicplayer.data.isAuthorizedFolderPath
 import top.geek_studio.chenlongcould.musicplayer.data.progressPercent
 import top.geek_studio.chenlongcould.musicplayer.model.Song
 import top.geek_studio.chenlongcould.musicplayer.ui.components.ArtworkImage
+import top.geek_studio.chenlongcould.musicplayer.ui.components.PlayerGlyph
 import top.geek_studio.chenlongcould.musicplayer.ui.components.formatDuration
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -162,6 +176,7 @@ fun LibraryScreen(
                 else -> {
                     LibraryContent(
                         state = state,
+                        onSectionChange = onSectionChange,
                         onPlaySong = onPlaySong,
                         onToggleFavorite = onToggleFavorite,
                         onClearRecentHistory = onClearRecentHistory,
@@ -232,12 +247,7 @@ private fun LibrarySearchField(
         placeholder = {
             Text("搜索歌曲、艺术家、专辑或文件夹")
         },
-        leadingIcon = {
-            Text(
-                text = "⌕",
-                style = MaterialTheme.typography.titleLarge,
-            )
-        },
+        leadingIcon = { PlayerGlyph(PlayerGlyph.SEARCH) },
         trailingIcon = {
             if (query.isNotEmpty()) {
                 TextButton(onClick = { onQueryChange("") }) {
@@ -246,7 +256,7 @@ private fun LibrarySearchField(
             }
         },
         singleLine = true,
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(16.dp),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions =
             KeyboardActions(
@@ -255,43 +265,72 @@ private fun LibrarySearchField(
     )
 }
 
+private val primaryLibrarySections = listOf(
+    LibrarySection.SONGS, LibrarySection.FAVORITES, LibrarySection.RECENT,
+    LibrarySection.ALBUMS, LibrarySection.ARTISTS, LibrarySection.FOLDERS,
+)
+
+private val LibrarySection.label: String
+    get() = when (this) {
+        LibrarySection.SONGS -> "歌曲"
+        LibrarySection.FAVORITES -> "收藏"
+        LibrarySection.RECENT -> "最近"
+        LibrarySection.RECENT_WEEK -> "近 7 天"
+        LibrarySection.RECENTLY_ADDED -> "新添加"
+        LibrarySection.MOST_PLAYED -> "常听"
+        LibrarySection.IN_PROGRESS -> "继续听"
+        LibrarySection.COMPLETED -> "已听完"
+        LibrarySection.LONG_FORM -> "长音频"
+        LibrarySection.UNPLAYED -> "未播放"
+        LibrarySection.ALBUMS -> "专辑"
+        LibrarySection.ARTISTS -> "艺术家"
+        LibrarySection.FOLDERS -> "文件夹"
+    }
+
 @Composable
 private fun LibrarySectionSelector(
     selected: LibrarySection,
     onSelected: (LibrarySection) -> Unit,
 ) {
-    Row(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 6.dp),
+    var moreVisible by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    LaunchedEffect(selected) {
+        val index = primaryLibrarySections.indexOf(selected).takeIf { it >= 0 }
+            ?: primaryLibrarySections.size
+        val visible = listState.layoutInfo.visibleItemsInfo
+        if (visible.none { it.index == index }) listState.animateScrollToItem(index)
+    }
+    LazyRow(
+        state = listState,
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        LibrarySection.entries.forEach { section ->
+        items(primaryLibrarySections, key = { it.name }, contentType = { "section" }) { section ->
             FilterChip(
                 selected = selected == section,
                 onClick = { onSelected(section) },
-                label = {
-                    Text(
-                        when (section) {
-                            LibrarySection.SONGS -> "歌曲"
-                            LibrarySection.FAVORITES -> "收藏"
-                            LibrarySection.RECENT -> "最近"
-                            LibrarySection.RECENT_WEEK -> "近 7 天"
-                            LibrarySection.RECENTLY_ADDED -> "新添加"
-                            LibrarySection.MOST_PLAYED -> "常听"
-                            LibrarySection.IN_PROGRESS -> "继续听"
-                            LibrarySection.COMPLETED -> "已听完"
-                            LibrarySection.LONG_FORM -> "长音频"
-                            LibrarySection.UNPLAYED -> "未播放"
-                            LibrarySection.ALBUMS -> "专辑"
-                            LibrarySection.ARTISTS -> "艺术家"
-                            LibrarySection.FOLDERS -> "文件夹"
-                        },
-                    )
-                },
+                label = { Text(section.label) },
             )
+        }
+        item(key = "smart-lists", contentType = "section") {
+            Box {
+                FilterChip(
+                    selected = selected !in primaryLibrarySections,
+                    onClick = { moreVisible = true },
+                    label = { Text(if (selected in primaryLibrarySections) "更多列表" else selected.label) },
+                )
+                DropdownMenu(expanded = moreVisible, onDismissRequest = { moreVisible = false }) {
+                    LibrarySection.entries.filterNot { it in primaryLibrarySections }.forEach { section ->
+                        val itemSelected = section == selected
+                        DropdownMenuItem(
+                            text = { Text(section.label) },
+                            onClick = { moreVisible = false; onSelected(section) },
+                            modifier = Modifier.semantics { this.selected = itemSelected },
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -299,6 +338,7 @@ private fun LibrarySectionSelector(
 @Composable
 private fun LibraryContent(
     state: MainUiState,
+    onSectionChange: (LibrarySection) -> Unit,
     onPlaySong: (Song) -> Unit,
     onToggleFavorite: (Song) -> Unit,
     onClearRecentHistory: () -> Unit,
@@ -313,9 +353,13 @@ private fun LibraryContent(
             SongList(
                 songs = state.songs,
                 currentMediaId = state.playback.mediaId,
+                isActivelyPlaying = state.playback.isPlaying,
                 favoriteMediaIds = state.favoriteMediaIds,
                 onPlaySong = onPlaySong,
                 onToggleFavorite = onToggleFavorite,
+                header = if (state.section == LibrarySection.SONGS && state.query.isBlank() && state.activeFilter == null) {
+                    { LibraryOverview(state, onPlaySong, onSectionChange) }
+                } else null,
             )
         }
 
@@ -328,6 +372,7 @@ private fun LibraryContent(
                 SongList(
                     songs = state.songs,
                     currentMediaId = state.playback.mediaId,
+                    isActivelyPlaying = state.playback.isPlaying,
                     favoriteMediaIds = state.favoriteMediaIds,
                     onPlaySong = onPlaySong,
                     onToggleFavorite = onToggleFavorite,
@@ -433,77 +478,20 @@ private fun LibraryContent(
             )
         }
 
-        LibrarySection.ALBUMS -> {
-            val albums by remember(state.songs) {
-                derivedStateOf {
-                    state.songs
-                        .groupBy(Song::album)
-                        .map { (name, songs) ->
-                            songs.toCollectionSummary(
-                                key = "album:$name",
-                                name = name,
-                                subtitle = "${songs.size} 首 • ${songs.firstOrNull()?.artist.orEmpty()}",
-                                value = name,
-                            )
-                        }
-                        .sortedBy { it.name.lowercase() }
+        LibrarySection.ALBUMS,
+        LibrarySection.ARTISTS,
+        LibrarySection.FOLDERS,
+        -> CollectionContent(
+            songs = state.songs,
+            section = state.section,
+            onClick = { collection ->
+                when (state.section) {
+                    LibrarySection.ALBUMS -> onOpenAlbum(collection.value)
+                    LibrarySection.ARTISTS -> onOpenArtist(collection.value)
+                    else -> onOpenFolder(collection.value, collection.name)
                 }
-            }
-
-            CollectionList(
-                collections = albums,
-                onClick = { onOpenAlbum(it.value) },
-            )
-        }
-
-        LibrarySection.ARTISTS -> {
-            val artists by remember(state.songs) {
-                derivedStateOf {
-                    state.songs
-                        .groupBy(Song::artist)
-                        .map { (name, songs) ->
-                            songs.toCollectionSummary(
-                                key = "artist:$name",
-                                name = name,
-                                subtitle = "${songs.size} 首 • ${songs.map(Song::album).distinct().size} 张专辑",
-                                value = name,
-                            )
-                        }
-                        .sortedBy { it.name.lowercase() }
-                }
-            }
-
-            CollectionList(
-                collections = artists,
-                onClick = { onOpenArtist(it.value) },
-            )
-        }
-
-        LibrarySection.FOLDERS -> {
-            val folders by remember(state.songs) {
-                derivedStateOf {
-                    state.songs
-                        .groupBy(Song::folderPath)
-                        .map { (path, songs) ->
-                            val sourceLabel =
-                                if (isAuthorizedFolderPath(path)) "授权目录" else "系统目录"
-                            songs.toCollectionSummary(
-                                key = "folder:$path",
-                                name = songs.firstOrNull()?.folderName.orEmpty(),
-                                subtitle =
-                                    "${songs.size} 首 • $sourceLabel • ${displayMusicFolderPath(path)}",
-                                value = path,
-                            )
-                        }
-                        .sortedBy { it.name.lowercase() }
-                }
-            }
-
-            CollectionList(
-                collections = folders,
-                onClick = { onOpenFolder(it.value, it.name) },
-            )
-        }
+            },
+        )
     }
 }
 
@@ -525,6 +513,7 @@ private fun SmartSongSection(
         SongList(
             songs = state.songs,
             currentMediaId = state.playback.mediaId,
+            isActivelyPlaying = state.playback.isPlaying,
             favoriteMediaIds = state.favoriteMediaIds,
             onPlaySong = onPlaySong,
             onToggleFavorite = onToggleFavorite,
@@ -538,24 +527,29 @@ private fun SmartSongSection(
 private fun SongList(
     songs: List<Song>,
     currentMediaId: String?,
+    isActivelyPlaying: Boolean,
     favoriteMediaIds: Set<String>,
     onPlaySong: (Song) -> Unit,
     onToggleFavorite: (Song) -> Unit,
     modifier: Modifier = Modifier,
     contextLabel: (Song) -> String? = { null },
+    header: (@Composable () -> Unit)? = null,
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
+        if (header != null) item(key = "library-overview", contentType = "overview") { header() }
         items(
             items = songs,
             key = { it.id },
+            contentType = { "song" },
         ) { song ->
             val mediaId = song.id.toString()
             SongRow(
                 song = song,
-                isPlaying = currentMediaId == mediaId,
+                isCurrent = currentMediaId == mediaId,
+                isPlaying = currentMediaId == mediaId && isActivelyPlaying,
                 isFavorite = mediaId in favoriteMediaIds,
                 contextLabel = contextLabel(song),
                 onClick = { onPlaySong(song) },
@@ -570,32 +564,72 @@ private fun SongList(
 }
 
 @Composable
+private fun LibraryOverview(
+    state: MainUiState,
+    onPlaySong: (Song) -> Unit,
+    onSectionChange: (LibrarySection) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("我的音乐", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text(
+                "${state.totalSongCount} 首歌曲 · ${state.favoriteMediaIds.size} 首收藏",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { state.songs.firstOrNull()?.let(onPlaySong) }) {
+                    PlayerGlyph(PlayerGlyph.PLAY, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onPrimary)
+                    Spacer(Modifier.width(6.dp))
+                    Text("播放全部")
+                }
+                if (state.inProgressSongCount > 0) {
+                    TextButton(onClick = { onSectionChange(LibrarySection.IN_PROGRESS) }) {
+                        Text("继续听 ${state.inProgressSongCount} 首")
+                    }
+                } else {
+                    TextButton(onClick = { onSectionChange(LibrarySection.RECENTLY_ADDED) }) { Text("最近添加") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SongRow(
     song: Song,
+    isCurrent: Boolean,
     isPlaying: Boolean,
     isFavorite: Boolean,
     contextLabel: String?,
     onClick: () -> Unit,
     onToggleFavorite: () -> Unit,
 ) {
-    val supportingText =
+    val supportingText = remember(song.artist, song.album, contextLabel) {
         buildList {
-            add(song.artist)
-            add(song.album)
-            add(song.folderName)
-            if (isAuthorizedFolderPath(song.folderPath)) add("SAF")
+            song.artist.takeIf(String::isNotBlank)?.let(::add)
+            song.album.takeIf(String::isNotBlank)?.let(::add)
             contextLabel?.takeIf(String::isNotBlank)?.let(::add)
         }.joinToString(" • ")
+    }
 
     ListItem(
-        modifier = Modifier.clickable(onClick = onClick),
+        modifier = Modifier.clickable(onClick = onClick).semantics { selected = isCurrent },
+        colors = ListItemDefaults.colors(
+            containerColor = if (isCurrent) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)
+                else MaterialTheme.colorScheme.surface,
+        ),
         leadingContent = {
             ArtworkImage(
                 artworkUri = song.albumArtUri?.let(Uri::parse),
                 fallbackUri = Uri.parse(song.contentUri),
                 seed = song.id,
                 modifier = Modifier.size(54.dp),
-                cornerRadius = 15.dp,
+                cornerRadius = 10.dp,
                 glyphSize = 24,
                 requestSize = 112.dp,
                 contentDescription = song.album,
@@ -610,9 +644,9 @@ private fun SongRow(
                     modifier = Modifier.weight(1f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    fontWeight = if (isPlaying) FontWeight.Bold else FontWeight.Medium,
+                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
                     color =
-                        if (isPlaying) {
+                        if (isCurrent) {
                             MaterialTheme.colorScheme.primary
                         } else {
                             MaterialTheme.colorScheme.onSurface
@@ -638,9 +672,9 @@ private fun SongRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                if (isPlaying) {
+                if (isCurrent) {
                     Text(
-                        text = "播放中",
+                        text = if (isPlaying) "播放中" else "当前",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -648,6 +682,9 @@ private fun SongRow(
                 TextButton(
                     onClick = onToggleFavorite,
                     contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.semantics {
+                        contentDescription = if (isFavorite) "取消收藏 ${song.title}" else "收藏 ${song.title}"
+                    },
                 ) {
                     Text(
                         text = if (isFavorite) "★" else "☆",
@@ -767,6 +804,42 @@ private fun formatListenTime(durationMs: Long): String {
     }
 }
 
+@Composable
+private fun CollectionContent(
+    songs: List<Song>,
+    section: LibrarySection,
+    onClick: (CollectionSummary) -> Unit,
+) {
+    // Do not use the song list itself as a composition key: List.hashCode walks the whole library.
+    val generation = remember(songs, section) { Any() }
+    val collections by key(generation) {
+        produceState<List<CollectionSummary>?>(null) {
+            value = withContext(Dispatchers.Default) {
+                val groups = when (section) {
+                    LibrarySection.ALBUMS -> songs.groupBy(Song::album)
+                    LibrarySection.ARTISTS -> songs.groupBy(Song::artist)
+                    else -> songs.groupBy(Song::folderPath)
+                }
+                groups.map { (key, entries) ->
+                    val name = if (section == LibrarySection.FOLDERS) entries.firstOrNull()?.folderName.orEmpty() else key
+                    val subtitle = when (section) {
+                        LibrarySection.ALBUMS -> "${entries.size} 首 • ${entries.firstOrNull()?.artist.orEmpty()}"
+                        LibrarySection.ARTISTS -> "${entries.size} 首 • ${entries.map(Song::album).toSet().size} 张专辑"
+                        else -> {
+                            val source = if (isAuthorizedFolderPath(key)) "授权目录" else "系统目录"
+                            "${entries.size} 首 • $source • ${displayMusicFolderPath(key)}"
+                        }
+                    }
+                    entries.toCollectionSummary("${section.name}:$key", name, subtitle, key)
+                }.sortedBy { it.name.lowercase(Locale.ROOT) }
+            }
+        }
+    }
+    val content = collections
+    if (content == null) LoadingState("正在整理音乐库…")
+    else CollectionList(content, onClick)
+}
+
 private data class CollectionSummary(
     val key: String,
     val name: String,
@@ -807,6 +880,7 @@ private fun CollectionList(
         items(
             items = collections,
             key = { it.key },
+            contentType = { "collection" },
         ) { collection ->
             ListItem(
                 modifier = Modifier.clickable { onClick(collection) },

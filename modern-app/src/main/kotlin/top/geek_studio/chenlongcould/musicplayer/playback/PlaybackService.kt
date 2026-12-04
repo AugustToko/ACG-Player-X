@@ -1,6 +1,7 @@
 package top.geek_studio.chenlongcould.musicplayer.playback
 
 import android.content.Intent
+import android.os.Bundle
 import android.os.SystemClock
 import androidx.glance.appwidget.updateAll
 import androidx.media3.common.AudioAttributes
@@ -8,6 +9,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import kotlinx.coroutines.CoroutineScope
@@ -22,10 +24,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import top.geek_studio.chenlongcould.musicplayer.data.LibraryStateRepository
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceRepository
 import top.geek_studio.chenlongcould.musicplayer.widget.PlaybackWidget
 import top.geek_studio.chenlongcould.musicplayer.widget.PlaybackWidgetStateStore
 import top.geek_studio.chenlongcould.musicplayer.widget.toPlaybackWidgetState
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     private val serviceScope =
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -41,6 +45,10 @@ class PlaybackService : MediaSessionService() {
     private var positionSaveJob: Job? = null
     private var widgetUpdateJob: Job? = null
     private var analyticsLoopJob: Job? = null
+    private val sourceStatuses = object : LinkedHashMap<String, Pair<Boolean, String?>>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Boolean, String?>>?): Boolean =
+            size > 64
+    }
 
     private val playerListener =
         object : Player.Listener {
@@ -48,6 +56,7 @@ class PlaybackService : MediaSessionService() {
                 mediaItem: MediaItem?,
                 reason: Int,
             ) {
+                publishSourceStatus()
                 playbackAnalyticsSampler.onMediaItemTransition()
                 requestPlaybackAnalyticsSample()
             }
@@ -63,6 +72,7 @@ class PlaybackService : MediaSessionService() {
                     events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION) ||
                     events.contains(Player.EVENT_POSITION_DISCONTINUITY) ||
                     events.contains(Player.EVENT_REPEAT_MODE_CHANGED) ||
+                    events.contains(Player.EVENT_PLAYBACK_PARAMETERS_CHANGED) ||
                     events.contains(Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED) ||
                     events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED)
                 ) {
@@ -101,6 +111,16 @@ class PlaybackService : MediaSessionService() {
 
         player =
             ExoPlayer.Builder(this)
+                .setMediaSourceFactory(
+                    DefaultMediaSourceFactory(
+                        sourceMediaDataSourceFactory(this, SourceRepository(this)) { mediaId, preview, error ->
+                            serviceScope.launch {
+                                sourceStatuses[mediaId] = preview to error
+                                publishSourceStatus()
+                            }
+                        },
+                    ),
+                )
                 .build()
                 .apply {
                     setAudioAttributes(audioAttributes, true)
@@ -155,6 +175,7 @@ class PlaybackService : MediaSessionService() {
             if (player.mediaItemCount != 0) return@launch
 
             player.repeatMode = restored.repeatMode
+            player.setPlaybackSpeed(restored.playbackSpeed)
             player.shuffleModeEnabled = restored.shuffleEnabled
             player.setMediaItems(
                 restored.mediaItems,
@@ -212,6 +233,16 @@ class PlaybackService : MediaSessionService() {
             }
     }
 
+    private fun publishSourceStatus() {
+        val mediaId = player.currentMediaItem?.mediaId
+        val status = mediaId?.let(sourceStatuses::get)
+        mediaSession?.setSessionExtras(Bundle().apply {
+            putString(SESSION_SOURCE_MEDIA_ID, mediaId)
+            putBoolean(SESSION_SOURCE_PREVIEW, status?.first == true)
+            putString(SESSION_SOURCE_ERROR, status?.second)
+        })
+    }
+
     private fun startPeriodicPositionPersistence() {
         serviceScope.launch {
             while (isActive) {
@@ -244,19 +275,32 @@ class PlaybackService : MediaSessionService() {
             // Capture the persisted generation before sampling. A clear/replace racing with the
             // following IO writes is rejected inside the repository's DataStore transaction.
             val generation = libraryStateRepository.readListeningDataGeneration()
+            val mediaId = player.currentMediaItem?.mediaId
+            val isPreview = mediaId?.let { sourceStatuses[it]?.first } == true
             val batch =
                 playbackAnalyticsSampler.sample(
                     sample =
                         PlaybackProgressSample(
-                            mediaId = player.currentMediaItem?.mediaId,
+                            mediaId = mediaId,
                             positionMs = player.currentPosition,
-                            durationMs = player.duration,
+                            // Finishing a preview must not mark the complete song as listened through.
+                            durationMs = if (isPreview) {
+                                C.TIME_UNSET
+                            } else player.duration,
                             isPlaying = player.isPlaying,
                             elapsedRealtimeMs = SystemClock.elapsedRealtime(),
                             wallClockMs = System.currentTimeMillis(),
                         ),
                     currentGeneration = generation,
                 ) ?: return
+
+            // A tracker may retain a previously known duration; also guard the durable update.
+            // Capture the source status on the player thread before switching to IO.
+            val progress = batch.progress?.let { update ->
+                if (sourceStatuses[update.mediaId]?.first == true) {
+                    update.copy(completed = false, durationMs = 0L)
+                } else update
+            }
 
             withContext(Dispatchers.IO) {
                 batch.playedMediaId?.let { mediaId ->
@@ -266,7 +310,7 @@ class PlaybackService : MediaSessionService() {
                         expectedGeneration = batch.generation,
                     )
                 }
-                batch.progress?.let { update ->
+                progress?.let { update ->
                     libraryStateRepository.recordProgress(
                         update = update,
                         expectedGeneration = batch.generation,

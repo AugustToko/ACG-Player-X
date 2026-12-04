@@ -3,8 +3,11 @@ package top.geek_studio.chenlongcould.musicplayer.playback
 import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
+import android.os.Bundle
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -38,6 +41,12 @@ data class PlaybackUiState(
     val album: String = "",
     val artworkUri: Uri? = null,
     val isPlaying: Boolean = false,
+    val playWhenReady: Boolean = false,
+    val isBuffering: Boolean = false,
+    val isEnded: Boolean = false,
+    val errorMessage: String? = null,
+    val isPreview: Boolean = false,
+    val playbackSpeed: Float = 1f,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val bufferedPositionMs: Long = 0L,
@@ -62,6 +71,11 @@ class PlayerConnection(
         )
     private val controllerFuture =
         MediaController.Builder(appContext, sessionToken)
+            .setListener(object : MediaController.Listener {
+                override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
+                    syncFrom(controller, rebuildQueue = false)
+                }
+            })
             .buildAsync()
 
     private val _state = MutableStateFlow(PlaybackUiState())
@@ -77,7 +91,7 @@ class PlayerConnection(
                 player: Player,
                 events: Player.Events,
             ) {
-                syncFrom(player)
+                syncFrom(player, rebuildQueue = events.contains(Player.EVENT_TIMELINE_CHANGED))
             }
         }
 
@@ -124,11 +138,53 @@ class PlayerConnection(
         }
     }
 
+    fun playMediaItems(items: List<MediaItem>, startIndex: Int = 0) {
+        if (items.isEmpty()) return
+        withController { player ->
+            player.setMediaItems(items, startIndex.coerceIn(items.indices), 0L)
+            player.prepare()
+            player.play()
+        }
+    }
+
+    fun enqueueMediaItem(item: MediaItem, playNext: Boolean = false) {
+        withController { player ->
+            if (player.mediaItemCount == 0) {
+                player.setMediaItem(item)
+                player.prepare()
+                player.play()
+            } else {
+                val index = if (playNext) {
+                    (player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount)
+                } else {
+                    player.mediaItemCount
+                }
+                player.addMediaItem(index, item)
+            }
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        if (!speed.isFinite()) return
+        withController { it.setPlaybackSpeed(speed.coerceIn(0.5f, 2f)) }
+    }
+
+    fun retryPlayback() {
+        withController { player ->
+            if (player.mediaItemCount > 0) {
+                player.prepare()
+                player.play()
+            }
+        }
+    }
+
     fun togglePlayPause() {
         withController { player ->
-            if (player.isPlaying) {
+            if (player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.playerError == null) {
                 player.pause()
             } else if (player.mediaItemCount > 0) {
+                if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
+                if (player.playbackState == Player.STATE_IDLE || player.playerError != null) player.prepare()
                 player.play()
             }
         }
@@ -143,21 +199,25 @@ class PlayerConnection(
 
     fun skipNext() {
         withController { player ->
+            val needsPrepare = player.playerError != null
             if (player.hasNextMediaItem()) {
                 player.seekToNextMediaItem()
             } else {
                 player.seekTo(0L)
             }
+            if (needsPrepare) player.prepare()
         }
     }
 
     fun skipPrevious() {
         withController { player ->
+            val needsPrepare = player.playerError != null
             if (player.currentPosition > RESTART_THRESHOLD_MS || !player.hasPreviousMediaItem()) {
                 player.seekTo(0L)
             } else {
                 player.seekToPreviousMediaItem()
             }
+            if (needsPrepare) player.prepare()
         }
     }
 
@@ -182,6 +242,7 @@ class PlayerConnection(
         withController { player ->
             if (index in 0 until player.mediaItemCount) {
                 player.seekToDefaultPosition(index)
+                if (player.playbackState == Player.STATE_IDLE || player.playerError != null) player.prepare()
                 player.play()
             }
         }
@@ -233,10 +294,12 @@ class PlayerConnection(
         }
     }
 
-    private fun syncFrom(player: Player) {
+    private fun syncFrom(player: Player, rebuildQueue: Boolean = true) {
         val currentItem = player.currentMediaItem
         val metadata = player.mediaMetadata
-        val queueItems =
+        val queueItems = if (!rebuildQueue && _state.value.queue.size == player.mediaItemCount) {
+            _state.value.queue
+        } else {
             buildList {
                 for (index in 0 until player.mediaItemCount) {
                     val item = player.getMediaItemAt(index)
@@ -259,6 +322,7 @@ class PlayerConnection(
                     )
                 }
             }
+        }
         val currentIndex =
             player.currentMediaItemIndex
                 .takeIf { it in queueItems.indices }
@@ -270,6 +334,9 @@ class PlayerConnection(
                 ?.let(Uri::parse)
                 ?: queueItems.getOrNull(currentIndex)?.mediaUri
 
+        val sourceExtras = (player as? MediaController)?.sessionExtras
+            ?.takeIf { it.getString(SESSION_SOURCE_MEDIA_ID) == currentItem?.mediaId }
+
         _state.value =
             PlaybackUiState(
                 isConnected = true,
@@ -280,6 +347,14 @@ class PlayerConnection(
                 album = metadata.albumTitle?.toString().orEmpty(),
                 artworkUri = metadata.artworkUri,
                 isPlaying = player.isPlaying,
+                playWhenReady = player.playWhenReady,
+                isBuffering = player.playbackState == Player.STATE_BUFFERING,
+                isEnded = player.playbackState == Player.STATE_ENDED,
+                errorMessage = player.playerError?.let { error ->
+                    sourceExtras?.getString(SESSION_SOURCE_ERROR) ?: playbackErrorMessage(error)
+                },
+                isPreview = sourceExtras?.getBoolean(SESSION_SOURCE_PREVIEW) == true,
+                playbackSpeed = player.playbackParameters.speed,
                 positionMs = normalizedTime(player.currentPosition),
                 durationMs = normalizedTime(player.duration),
                 bufferedPositionMs = normalizedTime(player.bufferedPosition),
@@ -319,6 +394,16 @@ class PlayerConnection(
         value
             .takeUnless { it == C.TIME_UNSET || it < 0L }
             ?: 0L
+
+    private fun playbackErrorMessage(error: PlaybackException): String =
+        when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "网络连接失败，请检查网络后重试"
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "音频地址失效或服务拒绝访问，请重试以刷新地址"
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "音频文件不可用，请检查文件或音乐源"
+            PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> "没有读取音频的权限"
+            else -> "暂时无法播放该曲目，请重试或切换歌曲"
+        }
 
     private companion object {
         const val RESTART_THRESHOLD_MS = 3_000L

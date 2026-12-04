@@ -14,11 +14,14 @@ import java.util.LinkedHashMap
 import kotlin.text.Charsets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceRepository
 
 enum class LyricsSource(
     val label: String,
 ) {
     IMPORTED("已导入 LRC"),
+    REMOTE("音乐源提供"),
     EMBEDDED_ID3_USLT("音频内嵌 · ID3 USLT"),
     EMBEDDED_ID3_SYLT("音频内嵌 · ID3 SYLT"),
     EMBEDDED_ID3_TEXT("音频内嵌 · ID3 文本标签"),
@@ -34,6 +37,7 @@ class LyricsRepository(
     context: Context,
 ) {
     private val appContext = context.applicationContext
+    private val sourceRepository = SourceRepository(appContext)
     private val lyricsDirectory = File(appContext.filesDir, LYRICS_DIRECTORY)
     private val preferences =
         appContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
@@ -56,6 +60,14 @@ class LyricsRepository(
             return@withContext ResolvedLyrics(imported, LyricsSource.IMPORTED)
         }
         if (mediaUri == null) return@withContext null
+        if (mediaUri.scheme == SourceLocator.SCHEME) {
+            val locator = SourceLocator.parse(mediaUri.toString()) ?: return@withContext null
+            val content = sourceRepository.lyrics(locator.sourceId, locator.trackId) ?: return@withContext null
+            val parsed = parseLrc(content)
+            return@withContext parsed.takeIf { it.lines.isNotEmpty() }?.let {
+                ResolvedLyrics(it, LyricsSource.REMOTE)
+            }
+        }
 
         val cacheKey = EmbeddedCacheKey(mediaId = mediaId, mediaUri = mediaUri.toString())
         val cached = synchronized(embeddedLyricsCache) { embeddedLyricsCache[cacheKey] }

@@ -44,6 +44,7 @@ private val AppDestination.label: String
     get() =
         when (this) {
             AppDestination.LIBRARY -> "音乐库"
+            AppDestination.SOURCES -> "音乐源"
             AppDestination.NOW_PLAYING -> "播放"
             AppDestination.SETTINGS -> "设置"
         }
@@ -52,6 +53,7 @@ private val AppDestination.glyph: String
     get() =
         when (this) {
             AppDestination.LIBRARY -> "♫"
+            AppDestination.SOURCES -> "◎"
             AppDestination.NOW_PLAYING -> "▶"
             AppDestination.SETTINGS -> "⚙"
         }
@@ -527,6 +529,18 @@ private fun DestinationContent(
             )
         }
 
+        AppDestination.SOURCES -> {
+            val sourcesViewModel: SourcesViewModel = viewModel()
+            val sourcesState by sourcesViewModel.uiState.collectAsStateWithLifecycle()
+            SourcesScreen(
+                state = sourcesState,
+                viewModel = sourcesViewModel,
+                onPlay = viewModel::playSourceTrack,
+                onEnqueue = viewModel::enqueueSourceTrack,
+                modifier = modifier,
+            )
+        }
+
         AppDestination.NOW_PLAYING -> {
             NowPlayingScreen(
                 playback = state.playback,
@@ -545,6 +559,8 @@ private fun DestinationContent(
                 onMoveQueueItem = viewModel::moveQueueItem,
                 onRemoveQueueItem = viewModel::removeQueueItem,
                 onClearQueue = viewModel::clearQueue,
+                onRetry = viewModel::retryPlayback,
+                onPlaybackSpeedChange = viewModel::setPlaybackSpeed,
                 modifier = modifier,
             )
         }

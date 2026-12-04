@@ -13,6 +13,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import top.geek_studio.chenlongcould.musicplayer.model.MEDIA_EXTRA_CONTENT_URI
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
 
 @RunWith(AndroidJUnit4::class)
 @MediumTest
@@ -66,6 +68,28 @@ class PlaybackStateStoreInstrumentedTest {
         assertEquals(42_500L, restored.positionMs)
         assertEquals(Player.REPEAT_MODE_ALL, restored.repeatMode)
         assertTrue(restored.shuffleEnabled)
+        assertEquals(1f, restored.playbackSpeed, 0f)
+    }
+
+    @Test
+    fun mixedQueueRestoresSourceIdentityAndSpeedWithoutPersistingSignedStreamUrl() {
+        val locator = SourceLocator("c97e8bbb-c7f9-4eb3-90f4-0e563d55292c", "track/青鸟")
+        val remote = queueItem(locator.mediaId, "Online song").copy(contentUri = locator.uri, folderPath = null)
+        val store = PlaybackStateStore(context)
+        assertTrue(store.saveQueue(PlaybackQueueSnapshot(
+            items = listOf(queueItem("101", "Local song"), remote), currentIndex = 1, positionMs = 21_500L,
+            repeatMode = Player.REPEAT_MODE_ALL, shuffleEnabled = false, playbackSpeed = 1.25f,
+        )))
+        val restored = requireNotNull(PlaybackStateStore(context).restore())
+        assertEquals(2, restored.mediaItems.size)
+        assertEquals(locator.mediaId, restored.mediaItems[1].mediaId)
+        assertEquals(locator.uri, restored.mediaItems[1].localConfiguration?.uri.toString())
+        assertEquals(locator.uri, restored.mediaItems[1].mediaMetadata.extras?.getString(MEDIA_EXTRA_CONTENT_URI))
+        assertEquals(1.25f, restored.playbackSpeed, 0f)
+        assertEquals(21_500L, restored.positionMs)
+
+        assertTrue(store.savePosition(PlaybackPositionSnapshot(1, 22_000L, Player.REPEAT_MODE_ALL, false, 1.5f)))
+        assertEquals(1.5f, requireNotNull(PlaybackStateStore(context).restore()).playbackSpeed, 0f)
     }
 
     @Test
