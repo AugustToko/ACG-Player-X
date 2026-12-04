@@ -3,6 +3,7 @@ package top.geek_studio.chenlongcould.musicplayer.ui
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -10,6 +11,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.LargeTest
 import androidx.test.platform.app.InstrumentationRegistry
@@ -17,6 +19,7 @@ import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -60,17 +63,19 @@ class SourceFavoritesUiInstrumentedTest {
             // The favorite row must return without another click on the favorites tab.
             waitForText(removedLabel)
             compose.onNodeWithContentDescription("取消收藏 ${track.title}")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .assertIsOn()
                 .assertIsEnabled()
                 .performClick()
 
-            runBlocking {
-                withTimeout(10_000L) {
-                    favorites.tracks.first { saved -> saved.none { it.mediaId == track.mediaId } }
-                }
-            }
             compose.waitUntil(timeoutMillis = 10_000L) {
                 compose.onAllNodesWithText(track.title).fetchSemanticsNodes().isEmpty()
             }
+            val persisted = runBlocking {
+                withTimeout(10_000L) { SourceFavoritesRepository(context).tracks.first() }
+            }
+            assertFalse("Removed favorite is still stored", persisted.any { it.mediaId == track.mediaId })
         } finally {
             runBlocking { favorites.setFavorite(track, false) }
         }
