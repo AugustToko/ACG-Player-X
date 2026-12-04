@@ -51,6 +51,8 @@ HTTPS 夹具覆盖：正常 JSON、HTTPS 重定向、拒绝 HTTP 降级、重定
 
 同一次运行中的性能作业选中了未签名的 release APK，安装失败，强停恢复、冷启动及滚动测试均未执行。后续改为选择包含万首曲库夹具的签名 benchmark 变体，并核对 5 个用例的设备报告、两组启动耗时和两组帧耗时样本。每次提交的实际结果见 [PR 的检查记录](https://github.com/AugustToko/ACG-Player-X/pull/7/checks)。
 
+提交 `f3dc8ade` 的 147 项 JVM 和 41 项 API 35 应用设备测试全部通过。强停与性能套件实际执行了 5 项。两项冷启动产生了样本，两个滚动用例的 ATD 跟踪缺少帧时间线，强停用例在重启前查找了过期的随机播放标签。后续性能套件使用标准 Google APIs 镜像，并读取界面实际展示的随机与循环状态。[该次设备报告](https://github.com/AugustToko/ACG-Player-X/actions/runs/47257474899)
+
 ## 仍需实际环境验证
 
 - 在用户的网易云兼容服务上验证中文搜索分页、试听、临时 URL 过期和 CDN HTTPS 可达性。

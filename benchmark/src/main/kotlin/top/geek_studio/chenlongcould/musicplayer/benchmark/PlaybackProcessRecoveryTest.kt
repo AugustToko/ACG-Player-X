@@ -59,10 +59,9 @@ class PlaybackProcessRecoveryTest {
         openDestination("播放")
         requireUiObject(By.text(SONG_TITLE), "Now-playing metadata did not appear")
 
-        clickAfterVerticalScroll("随机")
-        requireAfterVerticalScroll(By.text("随机✓"), "Shuffle state was not enabled")
-        clickAfterVerticalScroll("顺序")
-        requireAfterVerticalScroll(By.text("循环"), "Repeat-all state was not enabled")
+        requireAfterVerticalScroll(By.desc("随机播放").clickable(true), "Shuffle control was not visible").click()
+        requireUiObject(repeatControl, "Repeat control was not visible").click()
+        requirePlaybackModes("before force-stop")
 
         Thread.sleep(PERSISTENCE_SETTLE_MS)
         shell("am force-stop $TARGET_PACKAGE")
@@ -72,8 +71,7 @@ class PlaybackProcessRecoveryTest {
         openDestination("播放")
 
         requireUiObject(By.text(SONG_TITLE), "Queue item was not restored after force-stop")
-        requireAfterVerticalScroll(By.text("随机✓"), "Shuffle state was not restored after force-stop")
-        requireAfterVerticalScroll(By.text("循环"), "Repeat mode was not restored after force-stop")
+        requirePlaybackModes("after force-stop")
     }
 
     private fun launchTargetAndWaitForLibrary() {
@@ -94,12 +92,12 @@ class PlaybackProcessRecoveryTest {
         device.waitForIdle()
     }
 
-    private fun clickAfterVerticalScroll(text: String) {
-        requireAfterVerticalScroll(
-            selector = By.text(text),
-            message = "Control was not visible: $text",
-        ).click()
-        device.waitForIdle()
+    private fun requirePlaybackModes(stage: String) {
+        // Scroll to each row once, then wait for its value without scrolling past it.
+        requireAfterVerticalScroll(repeatControl, "Repeat control was not visible $stage")
+        requireUiObject(By.text("循环"), "Repeat-all mode was not active $stage")
+        requireAfterVerticalScroll(By.text("播放模式"), "Playback mode was not visible $stage")
+        requireUiObject(By.text("随机播放"), "Shuffle mode was not active $stage")
     }
 
     private fun requireAfterVerticalScroll(
@@ -136,6 +134,7 @@ class PlaybackProcessRecoveryTest {
     private fun shell(command: String): String = device.executeShellCommand(command)
 
     private companion object {
+        val repeatControl = By.desc("切换循环模式").clickable(true)
         const val EDIT_TEXT_CLASS = "android.widget.EditText"
         const val SONG_QUERY = "00001"
         const val SONG_TITLE = "Benchmark Song 00001"

@@ -41,7 +41,7 @@ ACG Player X 2.0 当前使用四层验证：
   :benchmark:pixel2Api35BenchmarkBenchmarkAndroidTest
 ```
 
-托管设备固定为 Pixel 2、API 35、AOSP ATD、x86_64，并关闭系统动画。Linux 环境必须提供 KVM。
+托管设备使用 Pixel 2、API 35、x86_64，并关闭系统动画。应用设备测试使用 AOSP ATD。Profile、强停恢复和宏基准使用标准 Google APIs 镜像，以便采集滚动时的帧时间线。Linux 环境必须提供 KVM。
 
 ### Samsung API 31 实机回归
 

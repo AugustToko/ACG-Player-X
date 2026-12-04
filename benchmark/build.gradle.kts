@@ -32,7 +32,8 @@ android {
                 create("pixel2Api35") {
                     device = "Pixel 2"
                     apiLevel = 35
-                    systemImageSource = "aosp-atd"
+                    // FrameTimingMetric needs SurfaceFlinger frame timelines. ATD images disable hardware rendering.
+                    systemImageSource = "google"
                     testedAbi = "x86_64"
                 }
             }
