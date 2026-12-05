@@ -56,7 +56,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel as composeViewModel
 import kotlinx.coroutines.launch
+import top.geek_studio.chenlongcould.musicplayer.playback.PreparedSourcePlaylistQueue
 import top.geek_studio.chenlongcould.musicplayer.sources.MusicSource
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceType
@@ -76,10 +78,14 @@ fun SourcesScreen(
     onPlay: (SourceTrack, List<SourceTrack>) -> Unit,
     onEnqueue: (SourceTrack, Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    onPlayPlaylist: ((PreparedSourcePlaylistQueue) -> Unit)? = null,
+    onEnqueuePlaylist: ((PreparedSourcePlaylistQueue) -> Unit)? = null,
 ) {
     var managing by rememberSaveable { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<MusicSource?>(null) }
-    var showSaved by rememberSaveable { mutableStateOf(false) }
+    var selectedTab by rememberSaveable { mutableStateOf(0) }
+    val showSaved = selectedTab == 1
+    val playlistsViewModel: SourcePlaylistsViewModel = composeViewModel()
     val searchListState = rememberLazyListState()
     val savedListState = rememberLazyListState()
     val keyboard = LocalSoftwareKeyboardController.current
@@ -105,92 +111,109 @@ fun SourcesScreen(
             TextButton(onClick = { viewModel.openEditor() }, enabled = readyToPlay) { Text("添加") }
         }
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp).horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            FilterChip(selected = !showSaved, onClick = { showSaved = false }, label = { Text("在线搜索") })
+            FilterChip(selected = selectedTab == 0, onClick = {
+                if (selectedTab == 2) playlistsViewModel.leavePage()
+                selectedTab = 0
+            }, label = { Text("在线搜索") })
             FilterChip(selected = showSaved, onClick = {
+                if (selectedTab == 2) playlistsViewModel.leavePage()
                 focus.clearFocus()
                 keyboard?.hide()
-                showSaved = true
+                selectedTab = 1
             }, label = { Text("在线收藏") })
+            FilterChip(selected = selectedTab == 2, onClick = {
+                focus.clearFocus()
+                keyboard?.hide()
+                selectedTab = 2
+            }, label = { Text("公开歌单") })
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            val sourcesById = remember(state.sources) { state.sources.associateBy(MusicSource::id) }
-            val duplicateNames = remember(state.sources) {
-                state.sources.groupingBy(MusicSource::name).eachCount().filterValues { it > 1 }.keys
-            }
-            val savedQueue = remember(state.savedTracks, sourcesById, readyToPlay) {
-                if (readyToPlay) state.savedTracks.filter { sourcesById[it.sourceId]?.enabled == true } else emptyList()
-            }
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                state = if (showSaved) savedListState else searchListState,
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (state.isReadingSources) item(key = "loading-sources") {
-                    CircularProgressIndicator(Modifier.size(24.dp))
+            if (selectedTab == 2) {
+                SourcePlaylistsScreen(
+                    viewModel = playlistsViewModel,
+                    onPlay = onPlayPlaylist,
+                    onAppend = onEnqueuePlaylist,
+                )
+            } else {
+                val sourcesById = remember(state.sources) { state.sources.associateBy(MusicSource::id) }
+                val duplicateNames = remember(state.sources) {
+                    state.sources.groupingBy(MusicSource::name).eachCount().filterValues { it > 1 }.keys
                 }
-                state.configurationError?.let { message ->
-                    item(key = "configuration-error") {
-                        SourceMessage(message, isError = true)
-                        TextButton(onClick = viewModel::reloadSources) { Text("重新读取音乐源") }
+                val savedQueue = remember(state.savedTracks, sourcesById, readyToPlay) {
+                    if (readyToPlay) state.savedTracks.filter { sourcesById[it.sourceId]?.enabled == true } else emptyList()
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    state = if (showSaved) savedListState else searchListState,
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (state.isReadingSources) item(key = "loading-sources") {
+                        CircularProgressIndicator(Modifier.size(24.dp))
                     }
-                }
-                state.savedError?.let { message ->
-                    item(key = "favorites-error") {
-                        SourceMessage(message, isError = true)
-                        TextButton(onClick = viewModel::reloadFavorites) { Text("重新读取在线收藏") }
+                    state.configurationError?.let { message ->
+                        item(key = "configuration-error") {
+                            SourceMessage(message, isError = true)
+                            TextButton(onClick = viewModel::reloadSources) { Text("重新读取音乐源") }
+                        }
                     }
-                }
-                if (showSaved) {
-                    when {
-                        state.savedTracks.isNotEmpty() -> {
-                            item(key = "favorites-heading") {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    Text("共 ${state.savedTracks.size} 首", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                                    TextButton(
-                                        enabled = savedQueue.isNotEmpty(),
-                                        onClick = { savedQueue.firstOrNull()?.let { onPlay(it, savedQueue) } },
-                                    ) { Text("播放可用歌曲 (${savedQueue.size})") }
+                    state.savedError?.let { message ->
+                        item(key = "favorites-error") {
+                            SourceMessage(message, isError = true)
+                            TextButton(onClick = viewModel::reloadFavorites) { Text("重新读取在线收藏") }
+                        }
+                    }
+                    if (showSaved) {
+                        when {
+                            state.savedTracks.isNotEmpty() -> {
+                                item(key = "favorites-heading") {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("共 ${state.savedTracks.size} 首", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                        TextButton(
+                                            enabled = savedQueue.isNotEmpty(),
+                                            onClick = { savedQueue.firstOrNull()?.let { onPlay(it, savedQueue) } },
+                                        ) { Text("播放可用歌曲 (${savedQueue.size})") }
+                                    }
+                                }
+                                items(state.savedTracks, key = SourceTrack::mediaId, contentType = { "source-track" }) { track ->
+                                    val source = sourcesById[track.sourceId]
+                                    val name = source?.label(duplicateNames) ?: track.sourceId.take(8)
+                                    val sourceLabel = when {
+                                        state.isReadingSources -> "$name · 正在读取来源"
+                                        state.configurationError != null -> "$name · 来源配置不可用"
+                                        source == null -> "$name · 来源已移除"
+                                        !source.enabled -> "$name · 来源已停用"
+                                        else -> name
+                                    }
+                                    SourceTrackRow(
+                                        track = track,
+                                        sourceLabel = sourceLabel,
+                                        canPlay = readyToPlay && source?.enabled == true,
+                                        isFavorite = true,
+                                        favoriteEnabled = state.savedReady && track.mediaId !in state.pendingFavoriteIds,
+                                        onSetFavorite = { viewModel.setFavorite(track, it) },
+                                        onPlay = { onPlay(track, savedQueue) },
+                                        onEnqueue = { enqueue(track, it) },
+                                    )
                                 }
                             }
-                            items(state.savedTracks, key = SourceTrack::mediaId, contentType = { "source-track" }) { track ->
-                                val source = sourcesById[track.sourceId]
-                                val name = source?.label(duplicateNames) ?: track.sourceId.take(8)
-                                val sourceLabel = when {
-                                    state.isReadingSources -> "$name · 正在读取来源"
-                                    state.configurationError != null -> "$name · 来源配置不可用"
-                                    source == null -> "$name · 来源已移除"
-                                    !source.enabled -> "$name · 来源已停用"
-                                    else -> name
-                                }
-                                SourceTrackRow(
-                                    track = track,
-                                    sourceLabel = sourceLabel,
-                                    canPlay = readyToPlay && source?.enabled == true,
-                                    isFavorite = true,
-                                    favoriteEnabled = state.savedReady && track.mediaId !in state.pendingFavoriteIds,
-                                    onSetFavorite = { viewModel.setFavorite(track, it) },
-                                    onPlay = { onPlay(track, savedQueue) },
-                                    onEnqueue = { enqueue(track, it) },
-                                )
+                            state.savedReady && state.savedError == null -> item(key = "empty-favorites") {
+                                SourceMessage("还没有在线收藏。点搜索结果旁的星标即可收藏歌曲。")
                             }
+                            state.savedError == null -> item(key = "loading-favorites") {
+                                CircularProgressIndicator(Modifier.size(24.dp))
+                            }
+                            else -> Unit
                         }
-                        state.savedReady && state.savedError == null -> item(key = "empty-favorites") {
-                            SourceMessage("还没有在线收藏。点搜索结果旁的星标即可收藏歌曲。")
-                        }
-                        state.savedError == null -> item(key = "loading-favorites") {
-                            CircularProgressIndicator(Modifier.size(24.dp))
-                        }
-                        else -> Unit
+                    } else {
+                        sourceSearch(state, viewModel, duplicateNames, onPlay, enqueue) { keyboard?.hide() }
                     }
-                } else {
-                    sourceSearch(state, viewModel, duplicateNames, onPlay, enqueue) { keyboard?.hide() }
                 }
+                SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter))
             }
-            SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter))
         }
     }
 
@@ -461,7 +484,7 @@ private fun SourceEditorDialog(state: SourcesUiState, onSave: (MusicSource) -> U
                     singleLine = true, enabled = !state.isSaving,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done))
                 Text(if (type == SourceType.NETEASE)
-                    "填写自己信任的网易云兼容 API 服务地址。当前支持匿名搜索、可用音频和歌词；会员曲目可能不可播放或仅能试听。"
+                    "填写自己信任的网易云兼容 API 服务地址。支持匿名搜索、公开歌单、可用音频和歌词；会员曲目可能不可播放或仅能试听。"
                 else "填写 schemaVersion=1 的 JSON 目录地址，包含 tracks 数组及每首音频的 HTTPS 地址。支持直接音频文件。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 state.editorError?.let { Text(it, color = MaterialTheme.colorScheme.error) }

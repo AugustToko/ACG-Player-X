@@ -37,8 +37,11 @@ import top.geek_studio.chenlongcould.musicplayer.lyrics.LyricsUiState
 import top.geek_studio.chenlongcould.musicplayer.model.Song
 import top.geek_studio.chenlongcould.musicplayer.playback.PlaybackUiState
 import top.geek_studio.chenlongcould.musicplayer.playback.PlayerConnection
+import top.geek_studio.chenlongcould.musicplayer.playback.PreparedSourcePlaylistQueue
 import top.geek_studio.chenlongcould.musicplayer.playback.toMediaItem
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceErrorKind
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceException
 import top.geek_studio.chenlongcould.musicplayer.shortcuts.AppShortcuts
 
 enum class AppDestination {
@@ -380,6 +383,23 @@ class MainViewModel(
 
     fun enqueueSourceTrack(track: SourceTrack, playNext: Boolean) =
         playerConnection.enqueueMediaItem(track.toMediaItem(), playNext)
+
+    fun playSourcePlaylist(queue: PreparedSourcePlaylistQueue) {
+        if (queue.size == 0) return
+        if (!playerConnection.playMediaItems(queue.items, ordered = true)) {
+            throw SourceException(SourceErrorKind.CONFIGURATION,
+                playerConnection.lastCommandError ?: "播放服务暂时无法接收歌单，请稍后重试")
+        }
+        navigateTo(AppDestination.NOW_PLAYING)
+    }
+
+    fun enqueueSourcePlaylist(queue: PreparedSourcePlaylistQueue) {
+        if (queue.size == 0) return
+        if (!playerConnection.enqueueMediaItems(queue.items)) {
+            throw SourceException(SourceErrorKind.CONFIGURATION,
+                playerConnection.lastCommandError ?: "播放服务暂时无法接收歌单，请稍后重试")
+        }
+    }
 
     fun setPlaybackSpeed(speed: Float) = playerConnection.setPlaybackSpeed(speed)
 

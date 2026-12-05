@@ -2,7 +2,7 @@
 
 ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器重写版。活动应用已经迁移到 **Jetpack Compose + Material 3 + AndroidX Media3**；旧 Java/XML/Fragment 源码仅保留作迁移参考，不参与默认构建。
 
-当前开发版本：**2.0.0-alpha23**。本轮构建与设备验证范围见 [`docs/MODERN_SOURCES_VALIDATION.md`](docs/MODERN_SOURCES_VALIDATION.md)。
+当前开发版本：**2.0.0-alpha23**。已有构建与设备验证范围见 [`docs/MODERN_SOURCES_VALIDATION.md`](docs/MODERN_SOURCES_VALIDATION.md)。后续公开歌单功能已实现源码，本次按要求只做静态审查，尚未重新运行编译或测试。
 
 ## 已实现能力
 
@@ -20,6 +20,8 @@ ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器
 
 - 独立音乐源入口：添加、编辑、启停、移除及连接测试
 - 网易云兼容 API：自建 HTTPS 地址、分页搜索、播放时解析 URL、普通 LRC、试听状态
+- 公开网易云歌单：数字 ID / 完整分享链接导入，固定顺序分页，保留不可用位置与重复曲目
+- 完整歌单资料保存到本机、离线翻页查看、整单顺序播放及一次批量追加；来源身份按 UUID 隔离
 - JSON 音乐目录：HTTPS 音频与封面、稳定曲目 ID、可选内联歌词、目录筛选
 - 搜索去抖、取消与迟到响应隔离；网络响应、目录数量和缓存均有上限
 - 播放已加载结果、下一首播放、追加到队列，与本地歌曲共享 Media3 服务
@@ -28,6 +30,8 @@ ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器
 - 当前采用匿名接口，不内置公共代理；账号登录、云端歌单同步尚未接入
 
 配置方法、JSON 示例、网易云参考项目与来源许可见 [`docs/THIRD_PARTY_SOURCES.md`](docs/THIRD_PARTY_SOURCES.md)。
+
+公开歌单实现、容量限制、取消与提交边界见 [`docs/NETEASE_PLAYLISTS_ALPHA23.md`](docs/NETEASE_PLAYLISTS_ALPHA23.md)。保存的是曲目资料，播放仍需联网且遵循实际权限；本次没有新增已通过运行验证的声明。
 
 ### 播放核心
 

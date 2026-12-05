@@ -45,6 +45,7 @@ data class PlaybackUiState(
     val isBuffering: Boolean = false,
     val isEnded: Boolean = false,
     val errorMessage: String? = null,
+    val sourceNotice: String? = null,
     val isPreview: Boolean = false,
     val playbackSpeed: Float = 1f,
     val positionMs: Long = 0L,
@@ -74,6 +75,11 @@ class PlayerConnection(
             .setListener(object : MediaController.Listener {
                 override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
                     syncFrom(controller, rebuildQueue = false)
+                    drainPendingActions(controller)
+                }
+
+                override fun onDisconnected(controller: MediaController) {
+                    if (!closed) failConnection("播放服务连接已断开，请重新启动应用后重试")
                 }
             })
             .buildAsync()
@@ -82,7 +88,15 @@ class PlayerConnection(
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
     private var controller: MediaController? = null
-    private var pendingAction: ((MediaController) -> Unit)? = null
+    private data class PendingAction(val mediaItemCount: Int, val action: (MediaController) -> Unit)
+    // Appending a playlist must not replace an earlier request while the service connects.
+    private val pendingActions = ArrayDeque<PendingAction>()
+    private var pendingMediaItemCount = 0
+    private var drainingPendingActions = false
+    private var queueReadyTimeoutJob: Job? = null
+    private var connectionFailure: String? = null
+    var lastCommandError: String? = null
+        private set
     private var closed = false
 
     private val listener =
@@ -110,14 +124,18 @@ class PlayerConnection(
 
                 runCatching { controllerFuture.get() }
                     .onSuccess { mediaController ->
+                        if (connectionFailure != null || !mediaController.isConnected) {
+                            failConnection("播放服务连接已断开，请重新启动应用后重试")
+                            mediaController.release()
+                            return@onSuccess
+                        }
                         controller = mediaController
                         mediaController.addListener(listener)
                         syncFrom(mediaController)
-                        pendingAction?.invoke(mediaController)
-                        pendingAction = null
+                        drainPendingActions(mediaController)
                     }
                     .onFailure {
-                        _state.value = PlaybackUiState(isConnected = false)
+                        failConnection("播放服务连接失败，请重新启动应用后重试")
                     }
             },
             ContextCompat.getMainExecutor(appContext),
@@ -128,7 +146,7 @@ class PlayerConnection(
         song: Song,
         queue: List<Song>,
     ) {
-        withController { player ->
+        withController(mediaItemCount = queue.size) { player ->
             val mediaItems = queue.map(Song::toMediaItem)
             val startIndex = queue.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
 
@@ -138,19 +156,32 @@ class PlayerConnection(
         }
     }
 
-    fun playMediaItems(items: List<MediaItem>, startIndex: Int = 0) {
-        if (items.isEmpty()) return
-        withController { player ->
-            player.setMediaItems(items, startIndex.coerceIn(items.indices), 0L)
+    fun playMediaItems(items: List<MediaItem>, startIndex: Int = 0, ordered: Boolean = false): Boolean {
+        if (items.isEmpty()) return rejectCommand("歌单没有可加入队列的曲目")
+        val snapshot = items.toList()
+        return withController(mediaItemCount = snapshot.size) { player ->
+            if (ordered) {
+                player.shuffleModeEnabled = false
+                // Explicit whole-playlist playback must be able to leave its first song.
+                if (player.repeatMode == Player.REPEAT_MODE_ONE) player.repeatMode = Player.REPEAT_MODE_OFF
+            }
+            player.setMediaItems(snapshot, startIndex.coerceIn(snapshot.indices), 0L)
             player.prepare()
             player.play()
         }
     }
 
     fun enqueueMediaItem(item: MediaItem, playNext: Boolean = false) {
-        withController { player ->
+        enqueueMediaItems(listOf(item), playNext)
+    }
+
+    /** One timeline mutation preserves order and duplicate occurrences within the supplied batch. */
+    fun enqueueMediaItems(items: List<MediaItem>, playNext: Boolean = false): Boolean {
+        if (items.isEmpty()) return rejectCommand("歌单没有可加入队列的曲目")
+        val snapshot = items.toList()
+        return withController(mediaItemCount = snapshot.size) { player ->
             if (player.mediaItemCount == 0) {
-                player.setMediaItem(item)
+                player.setMediaItems(snapshot)
                 player.prepare()
                 player.play()
             } else {
@@ -159,7 +190,7 @@ class PlayerConnection(
                 } else {
                     player.mediaItemCount
                 }
-                player.addMediaItem(index, item)
+                player.addMediaItems(index, snapshot)
             }
         }
     }
@@ -272,13 +303,16 @@ class PlayerConnection(
     }
 
     fun clearQueue() {
-        withController(MediaController::clearMediaItems)
+        withController { it.clearMediaItems() }
     }
 
     override fun close() {
         closed = true
         progressJob.cancel()
-        pendingAction = null
+        queueReadyTimeoutJob?.cancel()
+        queueReadyTimeoutJob = null
+        pendingActions.clear()
+        pendingMediaItemCount = 0
 
         controller?.run {
             removeListener(listener)
@@ -288,13 +322,106 @@ class PlayerConnection(
         controllerFuture.cancel(true)
     }
 
-    private fun withController(action: (MediaController) -> Unit) {
-        controller?.let(action) ?: run {
-            pendingAction = action
+    private fun withController(mediaItemCount: Int = 0, action: (MediaController) -> Unit): Boolean {
+        if (closed) return rejectCommand("播放连接已关闭，请重新启动应用后重试")
+        connectionFailure?.let { return rejectCommand(it) }
+        controller?.let { player ->
+            if (isControllerReady(player) && !drainingPendingActions) {
+                drainPendingActions(player)
+                if (connectionFailure != null) return false
+                return performControllerAction(player, action)
+            }
+            if (connectionFailure != null) return false
+        }
+        if (pendingActions.size >= MAX_PENDING_ACTIONS ||
+            mediaItemCount > MAX_PENDING_MEDIA_ITEMS - pendingMediaItemCount
+        ) return rejectCommand("播放服务仍在连接或恢复队列，待处理操作已达上限，请稍后重试")
+        pendingActions.addLast(PendingAction(mediaItemCount, action))
+        pendingMediaItemCount += mediaItemCount
+        lastCommandError = null
+        return true
+    }
+
+    private fun isControllerReady(player: MediaController): Boolean {
+        if (!player.isConnected) return failConnection("播放服务连接已断开，请重新启动应用后重试")
+        player.sessionExtras.getString(SESSION_QUEUE_RESTORE_ERROR)?.let { return failConnection(it) }
+        return player.sessionExtras.getBoolean(SESSION_QUEUE_READY, false)
+    }
+
+    /** Handshake and extras callbacks share one bounded FIFO; a late ready signal cannot revive it. */
+    private fun drainPendingActions(player: MediaController) {
+        if (closed || connectionFailure != null || controller !== player || drainingPendingActions) return
+        if (!isControllerReady(player)) {
+            if (connectionFailure == null && queueReadyTimeoutJob == null) {
+                queueReadyTimeoutJob = scope.launch {
+                    delay(QUEUE_READY_TIMEOUT_MS)
+                    if (!closed && connectionFailure == null && controller === player) {
+                        if (isControllerReady(player)) {
+                            drainPendingActions(player)
+                        } else if (connectionFailure == null) {
+                            failConnection("恢复播放队列超时，请重新启动应用后重试")
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        queueReadyTimeoutJob?.cancel()
+        queueReadyTimeoutJob = null
+        drainingPendingActions = true
+        try {
+            while (pendingActions.isNotEmpty() && !closed && connectionFailure == null) {
+                val pending = pendingActions.removeFirst()
+                pendingMediaItemCount -= pending.mediaItemCount
+                performControllerAction(player, pending.action)
+            }
+        } finally {
+            drainingPendingActions = false
         }
     }
 
+    private fun performControllerAction(player: MediaController, action: (MediaController) -> Unit): Boolean {
+        if (!player.isConnected) return failConnection("播放服务连接已断开，请重新启动应用后重试")
+        return try {
+            action(player)
+            if (!player.isConnected) {
+                failConnection("播放服务连接已断开，请重新启动应用后重试")
+            } else {
+                lastCommandError = null
+                true
+            }
+        } catch (_: Exception) {
+            if (!player.isConnected) {
+                failConnection("播放服务连接已断开，请重新启动应用后重试")
+            } else {
+                rejectCommand("播放服务暂时无法完成该操作，请检查播放器后重试")
+            }
+        }
+    }
+
+    private fun failConnection(message: String): Boolean {
+        queueReadyTimeoutJob?.cancel()
+        queueReadyTimeoutJob = null
+        pendingActions.clear()
+        pendingMediaItemCount = 0
+        connectionFailure = message
+        lastCommandError = message
+        _state.value = _state.value.copy(
+            isConnected = false, isPlaying = false, playWhenReady = false,
+            isBuffering = false, errorMessage = message,
+        )
+        return false
+    }
+
+    private fun rejectCommand(message: String): Boolean {
+        lastCommandError = message
+        _state.value = _state.value.copy(errorMessage = message)
+        return false
+    }
+
     private fun syncFrom(player: Player, rebuildQueue: Boolean = true) {
+        if (closed || connectionFailure != null) return
         val currentItem = player.currentMediaItem
         val metadata = player.mediaMetadata
         val queueItems = if (!rebuildQueue && _state.value.queue.size == player.mediaItemCount) {
@@ -335,7 +462,10 @@ class PlayerConnection(
                 ?: queueItems.getOrNull(currentIndex)?.mediaUri
 
         val sourceExtras = (player as? MediaController)?.sessionExtras
-            ?.takeIf { it.getString(SESSION_SOURCE_MEDIA_ID) == currentItem?.mediaId }
+            ?.takeIf {
+                it.getString(SESSION_SOURCE_MEDIA_ID) == currentItem?.mediaId &&
+                    it.getString(SESSION_SOURCE_PLAYBACK_KEY) == currentItem?.sourcePlaybackKey()
+            }
 
         _state.value =
             PlaybackUiState(
@@ -353,6 +483,7 @@ class PlayerConnection(
                 errorMessage = player.playerError?.let { error ->
                     sourceExtras?.getString(SESSION_SOURCE_ERROR) ?: playbackErrorMessage(error)
                 },
+                sourceNotice = sourceExtras?.getString(SESSION_SOURCE_NOTICE),
                 isPreview = sourceExtras?.getBoolean(SESSION_SOURCE_PREVIEW) == true,
                 playbackSpeed = player.playbackParameters.speed,
                 positionMs = normalizedTime(player.currentPosition),
@@ -369,6 +500,7 @@ class PlayerConnection(
     }
 
     private fun syncProgress(player: Player) {
+        if (closed || connectionFailure != null) return
         val current = _state.value
         val position = normalizedTime(player.currentPosition)
         val duration = normalizedTime(player.duration)
@@ -407,5 +539,8 @@ class PlayerConnection(
 
     private companion object {
         const val RESTART_THRESHOLD_MS = 3_000L
+        const val MAX_PENDING_ACTIONS = 32
+        const val MAX_PENDING_MEDIA_ITEMS = 20_000
+        const val QUEUE_READY_TIMEOUT_MS = 30_000L
     }
 }

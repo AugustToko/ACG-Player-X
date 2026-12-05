@@ -11,6 +11,8 @@ import java.util.LinkedHashMap
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
@@ -99,6 +101,78 @@ class SourceRepository internal constructor(
         }
     }
 
+    /** Read one public ID manifest, rather than trusting the possibly truncated `tracks` field. */
+    suspend fun openPlaylist(sourceId: String, input: String): SourcePlaylistSession = withContext(Dispatchers.IO) {
+        val id = parseNeteasePlaylistId(input)
+        val source = findNeteasePlaylistSource(sourceId)
+        val response = neteaseRequest(source, "playlist/detail", mapOf("id" to id, "s" to "0"))
+        currentCoroutineContext().ensureActive()
+        val playlist = decodeNeteasePlaylist(source.id, id, response)
+        ensureSourceUnchanged(source, "音乐源配置已更改，请重新导入歌单")
+        SourcePlaylistSession(source, playlist)
+    }
+
+    /**
+     * Pages slice the frozen manifest, not the live remote playlist. playlist/track/all fetches
+     * playlist/detail again on every call, so live offset pagination can move tracks between pages.
+     * song/detail requests the exact same ID window without that extra request or mutation race.
+     */
+    suspend fun playlistPage(
+        session: SourcePlaylistSession,
+        offset: Int,
+        limit: Int = SOURCE_PLAYLIST_PAGE_SIZE,
+    ): SourcePlaylistPage = withContext(Dispatchers.IO) {
+        ensurePlaylistSource(session)
+        val playlist = session.playlist
+        if (offset !in 0..playlist.total || limit !in 1..SOURCE_PLAYLIST_PAGE_SIZE) {
+            throw SourceException(SourceErrorKind.CONFIGURATION, "歌单分页参数无效")
+        }
+        if (offset == playlist.total) return@withContext SourcePlaylistPage(emptyList(), offset, false)
+        val end = minOf(offset + limit, playlist.total)
+        val ids = playlist.trackIds.subList(offset, end)
+        if (ids.any { !isNeteasePlaylistId(it) }) {
+            throw SourceException(SourceErrorKind.CONFIGURATION, "歌单包含无效的歌曲 ID")
+        }
+        val response = neteaseRequest(
+            session.source,
+            "song/detail",
+            mapOf("ids" to ids.distinct().joinToString(",")),
+        )
+        currentCoroutineContext().ensureActive()
+        val entries = decodeNeteasePlaylistEntries(session.source.id, ids, offset, response)
+        ensurePlaylistSource(session)
+        // Even an entirely unavailable page consumes all requested positions.
+        SourcePlaylistPage(entries, nextOffset = end, hasMore = end < playlist.total)
+    }
+
+    /** Reuse saved metadata only with the exact source UUID; a similarly named source is unrelated. */
+    suspend fun playlistSession(playlist: SourcePlaylist): SourcePlaylistSession = withContext(Dispatchers.IO) {
+        val source = findNeteasePlaylistSource(playlist.sourceId)
+        validatePlaylistManifest(playlist)
+        SourcePlaylistSession(source, playlist)
+    }
+
+    suspend fun ensurePlaylistSource(session: SourcePlaylistSession) {
+        currentCoroutineContext().ensureActive()
+        if (session.source.id != session.playlist.sourceId || session.source.type != SourceType.NETEASE) {
+            throw SourceException(SourceErrorKind.CONFIGURATION, "歌单与音乐源身份不一致")
+        }
+        if (!isNeteasePlaylistId(session.playlist.id) || session.playlist.total > MAX_SOURCE_PLAYLIST_TRACKS) {
+            throw SourceException(SourceErrorKind.CONFIGURATION, "歌单身份或歌曲数量无效")
+        }
+        if (!session.source.enabled) throw SourceException(SourceErrorKind.DISABLED, "该音乐源已停用")
+        ensureSourceUnchanged(session.source, "音乐源已更改、停用或删除，请重新打开歌单")
+        currentCoroutineContext().ensureActive()
+    }
+
+    private suspend fun findNeteasePlaylistSource(sourceId: String): MusicSource {
+        val source = findSource(sourceId)
+        if (source.type != SourceType.NETEASE) {
+            throw SourceException(SourceErrorKind.CONFIGURATION, "公开歌单需要网易云兼容音乐源")
+        }
+        return source
+    }
+
     /** Resolve just before opening media; callers persist SourceLocator, never this expiring URL. */
     suspend fun resolve(sourceId: String, trackId: String): ResolvedSourceTrack = withContext(Dispatchers.IO) {
         if (!isTrackId(trackId)) throw SourceException(SourceErrorKind.CONFIGURATION, "歌曲 ID 无效")
@@ -111,21 +185,41 @@ class SourceRepository internal constructor(
                     "song/url/v1",
                     mapOf("id" to trackId, "level" to "standard", "unblock" to "false"),
                 )
-                val values = response.optJSONArray("data") ?: throw unavailableTrack()
-                // Never assume the server preserves request order or returns the requested ID.
-                val value = (0 until values.length()).asSequence()
-                    .mapNotNull(values::optJSONObject)
-                    .firstOrNull { it.opt("id")?.toString() == trackId }
-                    ?: throw unavailableTrack()
+                ensureSourceUnchanged(source, "音乐源配置已更改，请重新选择歌曲")
+                val values = response.optJSONArray("data")
+                    ?: throw SourceException(SourceErrorKind.PROTOCOL, "音乐服务缺少播放地址结果")
+                // One ID was requested. A missing, duplicate or unrelated result is a protocol
+                // error, not evidence that this song is unavailable (and safe to auto-skip).
+                if (values.length() != 1) {
+                    throw SourceException(SourceErrorKind.PROTOCOL, "音乐服务返回的播放地址数量与请求不一致")
+                }
+                val value = values.optJSONObject(0)
+                    ?: throw SourceException(SourceErrorKind.PROTOCOL, "音乐服务返回了无效的播放地址结果")
+                if (neteaseObjectId(value) != trackId) {
+                    throw SourceException(SourceErrorKind.PROTOCOL, "音乐服务返回的歌曲 ID 与请求不一致")
+                }
+                when (val code = value.neteaseCode()) {
+                    200 -> Unit
+                    401, 403, 404 -> throw unavailableTrack()
+                    429 -> throw SourceException(SourceErrorKind.HTTP, "音乐源请求过于频繁，请稍后重试")
+                    in 500..599 -> throw SourceException(SourceErrorKind.HTTP, "音乐服务暂时故障，请稍后重试")
+                    else -> throw SourceException(SourceErrorKind.PROTOCOL, "音乐服务返回歌曲地址错误（$code）")
+                }
+                if (!value.has("url")) {
+                    throw SourceException(SourceErrorKind.PROTOCOL, "音乐服务未返回播放地址字段")
+                }
                 val url = value.optionalString("url")?.takeIf(String::isNotBlank) ?: throw unavailableTrack()
-                if (value.optInt("code", 200) != 200) throw unavailableTrack()
                 ResolvedSourceTrack(
                     url = neteaseHttpsUrl(url),
-                    isPreview = value.has("freeTrialInfo") && !value.isNull("freeTrialInfo"),
+                    isPreview = value.optJSONObject("freeTrialInfo") != null,
                 )
             }
             SourceType.JSON_CATALOG -> {
-                val entry = catalog(source).entries.firstOrNull { it.track.id == trackId } ?: throw unavailableTrack()
+                val entries = catalog(source).entries
+                // A source removed or changed during the request must not masquerade as an
+                // unavailable song and cause the player to consume subsequent queue positions.
+                ensureSourceUnchanged(source, "音乐源配置已更改，请重新选择歌曲")
+                val entry = entries.firstOrNull { it.track.id == trackId } ?: throw unavailableTrack()
                 ResolvedSourceTrack(entry.url)
             }
         }
@@ -185,12 +279,16 @@ class SourceRepository internal constructor(
 
     private suspend fun neteaseRequest(source: MusicSource, route: String, parameters: Map<String, String>): JSONObject {
         val response = getJson(sourceEndpoint(source, route, parameters))
-        if (response.optInt("code", -1) != 200) {
+        currentCoroutineContext().ensureActive()
+        val code = response.neteaseCode()
+        if (code != 200) {
             throw SourceException(
-                SourceErrorKind.PROTOCOL,
-                when (response.optInt("code")) {
+                if (code == 429 || code in 500..599) SourceErrorKind.HTTP else SourceErrorKind.PROTOCOL,
+                when (code) {
                     301, 302, 401 -> "此接口需要登录，当前版本只支持匿名访问"
                     403 -> "音乐服务拒绝访问，请检查服务端配置"
+                    429 -> "音乐源请求过于频繁，请稍后重试"
+                    in 500..599 -> "音乐服务暂时故障，请稍后重试"
                     else -> "音乐服务返回业务错误，请稍后重试"
                 },
             )
@@ -377,6 +475,20 @@ private fun JSONObject.optionalString(key: String): String? = when {
     !has(key) || isNull(key) -> null
     opt(key) is String -> getString(key)
     else -> throw SourceException(SourceErrorKind.PROTOCOL, "音乐源字段 $key 需要字符串")
+}
+
+/** JSONObject.optInt coerces fractions, numeric strings and overflowing longs. Fail closed. */
+private fun JSONObject.neteaseCode(): Int {
+    val value = opt("code")
+    val number = when (value) {
+        is Int -> return value
+        is Long -> value
+        else -> throw SourceException(SourceErrorKind.PROTOCOL, "音乐服务未返回有效的整数状态码")
+    }
+    if (number !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+        throw SourceException(SourceErrorKind.PROTOCOL, "音乐服务状态码超出有效范围")
+    }
+    return number.toInt()
 }
 
 private fun textField(value: String?, required: Boolean = false): String {

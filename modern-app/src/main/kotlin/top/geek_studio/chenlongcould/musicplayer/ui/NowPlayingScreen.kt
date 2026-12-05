@@ -127,11 +127,6 @@ fun NowPlayingScreen(
             },
         )
 
-        if (playback.mediaId == null) {
-            EmptyPlayer()
-            return
-        }
-
         playback.errorMessage?.let { message ->
             Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
@@ -140,6 +135,18 @@ fun NowPlayingScreen(
                     TextButton(onClick = onRetry) { Text("重试播放") }
                 }
             }
+        }
+        playback.sourceNotice?.let { message ->
+            Text(
+                message,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        if (playback.mediaId == null) {
+            EmptyPlayer()
+            return
         }
         if (playback.isPreview) Text(
             "当前播放的是试听片段，完整播放取决于音乐服务的授权",

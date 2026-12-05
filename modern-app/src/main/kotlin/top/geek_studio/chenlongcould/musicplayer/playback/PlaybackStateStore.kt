@@ -136,7 +136,8 @@ class PlaybackStateStore(
                                 .setMediaId(item.optString(KEY_MEDIA_ID))
                                 .setUri(Uri.parse(contentUri))
                                 .setMediaMetadata(metadata)
-                                .build(),
+                                .build()
+                                .withFreshSourcePlaybackKey(),
                         )
                     }
                 }

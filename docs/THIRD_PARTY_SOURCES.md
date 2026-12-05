@@ -2,13 +2,13 @@
 
 第三方源让 ACG Player X 在本地 MediaStore、SAF 音乐之外，连接用户自行配置的音乐服务。播放器继续使用同一个 Media3 播放服务、队列和系统媒体控件；每个在线曲目都有独立的来源身份。
 
-本轮接口研究核实日期：**2026-12-04**。本文会区分应用已经接入的能力、上游接口提供的能力和仍需联调的部分。
+歌单补丁接口复核日期：**2026-12-05**。本文会区分源码已实现的能力、上游接口提供的能力和仍需联调的部分。
 
 ## 1. 本轮范围
 
 - 添加、管理和启停来源，不预置公共 API 服务器。
 - 支持网易云兼容 API，以及用户自己的 JSON 音乐目录。
-- 网易云首轮采用匿名访问，提供搜索、播放地址解析和普通 LRC 歌词。
+- 网易云采用客户端匿名访问，提供搜索、公开歌单导入、分页浏览、本地歌单副本、整单播放、追加队列、播放地址解析和普通 LRC 歌词。
 - 队列保存稳定的来源及曲目身份，播放时再解析网易云临时音频地址。在线曲目仅保存本地封面 URI，恢复旧队列时也会跳过远程封面。
 - 账号登录、二维码授权、账户歌单同步和逐字歌词不属于本轮实现范围。
 
@@ -19,6 +19,18 @@
 在搜索结果或正在播放页点星标，再从「音乐源 → 在线收藏」打开。收藏按最近添加排序，可从指定歌曲开始播放，也可以点「播放可用歌曲」连续播放所有已启用来源的收藏。切换到其他页面再返回时会保留页签和列表位置。
 
 收藏保存在本设备，最多 2,000 首，序列化数据上限为 2 MiB。每条记录保存来源 UUID、曲目 ID、标题、歌手、专辑和时长。播放时重新解析音频地址，收藏列表用占位封面。来源停用时会保留条目，重新启用即可播放。移除来源后仍可取消收藏。重新创建的来源会获得新的 UUID。
+
+### 公开歌单
+
+从「音乐源 → 公开歌单」选择网易云兼容 API 来源，粘贴歌单数字 ID 或完整的网易云歌单链接。支持普通 `/playlist?id=...`、`/#/playlist?id=...` 和移动端 `/m/playlist?id=...`。完整分享文本中只有一个这样的链接时也可提取；短链接需要先由用户展开。输入链接仅用于提取 ID，客户端所有接口请求仍发往选定来源。
+
+只有返回 `privacy=0`、ID 匹配且 `trackCount` 与完整 `trackIds` 数量一致的歌单会被接受。先固定所有歌曲 ID 的顺序，再以每页最多 100 个位置调用 `/song/detail`。详情缺失或明确不可用的歌曲保留原编号；重复歌曲位置也保留。歌单在服务器端发生编辑时，当前浏览仍基于打开时的快照，点「刷新歌单」才读取新顺序。
+
+「整单播放」「追加队列」「保存到本机」都会先读取完整元数据；失败或准备阶段取消不会提交半张歌单。整单播放关闭随机并退出单曲循环，追加按当前队列末尾顺序加入且保留现有播放状态。播放时仍逐首检查实际权限，许可试听会显示为试听，明确不可用的歌曲可跳过；网络故障、限流或来源变更不会被当成版权不可用而连续跳过。
+
+本地副本只保存身份、顺序、文字资料及不可用占位，不下载音频，也不保存临时媒体 URL、远程封面 URL 或账号凭据。支持单张最多 10,000 个位置、最多 50 张歌单、合计最多 20,000 个位置及 8 MiB 序列化数据。超限会明确拒绝，不会悄悄截断。来源停用或删除后仍能离线翻页查看、删除副本；新建的同名来源不会自动接管旧副本。
+
+具体实现、取消边界、接口差异及未运行的验证场景见 [Alpha23 公开歌单补丁说明](NETEASE_PLAYLISTS_ALPHA23.md)。本次歌单补丁遵照要求**未运行编译或测试**；前轮 Alpha23 的通过记录不代表本次补丁已通过运行验证。
 
 ## 2. 配置服务地址
 
@@ -94,7 +106,9 @@ JSON 目录在客户端筛选，不需要服务端实现搜索接口。目录适
 | 用途 | 路径与参数 | 处理原则 |
 | --- | --- | --- |
 | 搜索单曲 | `/cloudsearch`：`keywords`、`type=1`、`limit`、`offset` | 分页加载；从返回歌曲对象提取标题、歌手、专辑、时长和封面。 |
-| 解析音频地址 | `/song/url/v1`：`id`、`level=standard` | 播放前解析；HTTP 成功不等于歌曲可用，仍检查业务结果和 URL。 |
+| 公开歌单快照 | `/playlist/detail`：`id`、`s=0` | 读取公开状态、元数据、总数和完整 `trackIds`；不依赖可能不全的 `tracks`。 |
+| 固定顺序的歌曲详情分页 | `/song/detail`：`ids` | 从快照按 `offset/limit` 取最多 100 个位置，再按 ID 映射回原位置；缺失项仍消耗原位置。 |
+| 解析音频地址 | `/song/url/v1`：`id`、`level=standard`、`unblock=false` | 播放前解析；HTTP 成功不等于歌曲可用，仍检查业务结果和 URL。 |
 | 获取普通歌词 | `/lyric`：`id` | 使用 LRC 内容；歌曲没有歌词时应保留正常播放能力。 |
 
 接口调用应携带明确的超时、响应大小和结果数量限制。快速修改查询时取消或忽略旧请求，不能让先发后到的响应覆盖当前结果。搜索结果不会为了显示列表而逐首请求音频 URL。
@@ -103,14 +117,14 @@ JSON 目录在客户端筛选，不需要服务端实现搜索接口。目录适
 
 曲目身份包含源 ID 和服务曲目 ID，避免两个来源使用相同数字 ID 时发生收藏、历史或播放队列冲突。网易云播放 URL 是可过期的临时信息，不作为曲目的持久身份。
 
+`/playlist/track/all` 的源码默认读取 1000 首，并支持 `limit/offset`，但它每次都重新读取服务器端的当前歌单再请求歌曲详情，且只返回后一次详情响应。为了在远端歌单编辑、详情缺失或乱序时保持完整顺序，本次客户端直接分页请求已固定的 ID 窗口；不把每页返回的 `songs.size` 当作下一页游标，也不依赖该接口默认上限。
+
 ### 上游支持但本轮尚未接入的能力
 
 以下只说明后续扩展的上游契约，不代表当前应用已经提供对应界面：
 
 | 能力 | 上游接口 |
 | --- | --- |
-| 歌单详情 | `/playlist/detail?id=...`；`tracks` 不保证包含整张歌单。 |
-| 分页读取歌单曲目 | `/playlist/track/all?id=...&limit=...&offset=...`；必须显式分页，避免依赖默认 1000 首。 |
 | 逐字歌词 | `/lyric/new?id=...`。 |
 | 二维码授权 | `/login/qr/key`、`/login/qr/create`、`/login/qr/check`。 |
 | 登录状态 | `/login/status`。 |
@@ -168,6 +182,8 @@ ENABLE_RANDOM_CN_IP=false
 | 播放地址与音质参数 | [`module/song_url_v1.js`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/module/song_url_v1.js) |
 | 普通歌词 | [`module/lyric.js`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/module/lyric.js) |
 | 分页读取歌单 | [`module/playlist_track_all.js`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/module/playlist_track_all.js) |
+| 完整歌单 ID 清单与按 ID 详情 | [`module/playlist_detail.js`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/module/playlist_detail.js)、[`module/song_detail.js`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/module/song_detail.js) |
+| 公开状态与歌曲权限字段 | [`module/playlist_create.js`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/module/playlist_create.js)、[`public/docs/home.md`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/public/docs/home.md) |
 | 二维码状态及轮询示例 | [`public/qrlogin.html`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/public/qrlogin.html) |
 | 部署与环境配置 | [`README.MD`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/README.MD)、[`.env.prod.example`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/.env.prod.example) |
 | HTTP 请求和响应包装 | [`server.js`](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/blob/main/server.js) |

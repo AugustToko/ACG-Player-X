@@ -45,7 +45,6 @@ class SourceRepositoryNeteaseInstrumentedTest {
                     resolutions++
                     val trial = if (resolutions == 1) """{"start":0,"end":30}""" else "null"
                     JSONObject("""{"code":200,"data":[
-                        {"id":99,"code":200,"url":"https://audio.invalid/wrong.mp3"},
                         {"id":42,"code":200,"url":"https://audio.invalid/42?ticket=$resolutions","freeTrialInfo":$trial}
                     ]}""")
                 }
@@ -73,7 +72,7 @@ class SourceRepositoryNeteaseInstrumentedTest {
     }
 
     @Test
-    fun missingOrRestrictedSongsAndDisabledSourcesStayUnavailable() = runBlocking {
+    fun mismatchedResultsFailProtocolWhileRestrictedSongsStayUnavailable() = runBlocking {
         var requests = 0
         withRepository({ uri ->
             requests++
@@ -89,7 +88,7 @@ class SourceRepositoryNeteaseInstrumentedTest {
                 else -> error("Unexpected service path: ${uri.path}")
             }
         }) { repository ->
-            assertFailure(SourceErrorKind.UNAVAILABLE) { repository.resolve(source.id, "42") }
+            assertFailure(SourceErrorKind.PROTOCOL) { repository.resolve(source.id, "42") }
             assertFailure(SourceErrorKind.UNAVAILABLE) { repository.resolve(source.id, "43") }
             assertFailure(SourceErrorKind.UNAVAILABLE) { repository.resolve(source.id, "44") }
             assertFailure(SourceErrorKind.PROTOCOL) { repository.search(source.id, "登录") }

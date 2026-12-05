@@ -544,6 +544,8 @@ private fun DestinationContent(
                     onPlay = viewModel::playSourceTrack,
                     onEnqueue = viewModel::enqueueSourceTrack,
                     modifier = modifier,
+                    onPlayPlaylist = viewModel::playSourcePlaylist,
+                    onEnqueuePlaylist = viewModel::enqueueSourcePlaylist,
                 )
             }
         }

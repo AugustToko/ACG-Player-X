@@ -7,11 +7,15 @@ import androidx.glance.appwidget.updateAll
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,7 +27,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import top.geek_studio.chenlongcould.musicplayer.data.LibraryStateRepository
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceErrorKind
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceRepository
 import top.geek_studio.chenlongcould.musicplayer.widget.PlaybackWidget
 import top.geek_studio.chenlongcould.musicplayer.widget.PlaybackWidgetStateStore
@@ -46,13 +53,68 @@ class PlaybackService : MediaSessionService() {
     private var positionSaveJob: Job? = null
     private var widgetUpdateJob: Job? = null
     private var analyticsLoopJob: Job? = null
-    private val sourceStatuses = object : LinkedHashMap<String, Pair<Boolean, String?>>(16, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Boolean, String?>>?): Boolean =
+    private val sourceStatuses = object : LinkedHashMap<String, SourceResolutionStatus>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SourceResolutionStatus>?): Boolean =
             size > 64
     }
+    // Analytics can flush the previous song after a transition. Only statuses actually sampled
+    // while current affect that song's history, never a prebuffered duplicate's status.
+    private val sampledPreviews = object : LinkedHashMap<String, Boolean>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > 64
+    }
+    private var queueGeneration = 0L
+    private var queueRestoreComplete = false
+    private var queueRestoreError: String? = null
+    private var unavailableSkipJob: Job? = null
+    private val unavailableWindowUids = HashSet<Any>()
+    private var automaticSkipTargetUid: Any? = null
+    private var skippedUnavailableCount = 0
+    private var sourceQueueNotice: String? = null
+    private var lastPlayWhenReady = false
 
     private val playerListener =
         object : Player.Listener {
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                    queueGeneration++
+                    resetUnavailableRecovery()
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                if (automaticSkipTargetUid != null && newPosition.windowUid == automaticSkipTargetUid) {
+                    automaticSkipTargetUid = null
+                } else {
+                    // A manual seek/retry starts a new attempt rather than inheriting a failed pass.
+                    resetUnavailableRecovery()
+                }
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                val resumed = playWhenReady && !lastPlayWhenReady
+                lastPlayWhenReady = playWhenReady
+                if (resumed) {
+                    resetUnavailableRecovery()
+                } else if (!playWhenReady) {
+                    unavailableSkipJob?.cancel()
+                    automaticSkipTargetUid = null
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                // Bound a consecutive failure pass, while allowing later deliberate repeat cycles.
+                if (isPlaying) unavailableWindowUids.clear()
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                skipUnavailableSource(error)
+            }
+
             override fun onMediaItemTransition(
                 mediaItem: MediaItem?,
                 reason: Int,
@@ -114,9 +176,11 @@ class PlaybackService : MediaSessionService() {
             ExoPlayer.Builder(this)
                 .setMediaSourceFactory(
                     DefaultMediaSourceFactory(
-                        sourceMediaDataSourceFactory(this, SourceRepository(this)) { mediaId, preview, error ->
+                        sourceMediaDataSourceFactory(this, SourceRepository(this)) { status ->
                             serviceScope.launch {
-                                sourceStatuses[mediaId] = preview to error
+                                val previous = sourceStatuses[status.playbackKey]
+                                if (previous != null && status.requestId < previous.requestId) return@launch
+                                sourceStatuses[status.playbackKey] = status
                                 publishSourceStatus()
                             }
                         },
@@ -133,6 +197,9 @@ class PlaybackService : MediaSessionService() {
             MediaSession.Builder(this, player)
                 .build()
 
+        // A controller may connect while restore is reading preferences. Publish the barrier
+        // before exposing the session so append commands cannot mistake that state for no queue.
+        publishSourceStatus()
         publishWidgetState()
         restorePlaybackState()
         startPeriodicPositionPersistence()
@@ -150,6 +217,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        unavailableSkipJob?.cancel()
         queueSaveJob?.cancel()
         positionSaveJob?.cancel()
         widgetUpdateJob?.cancel()
@@ -167,26 +235,43 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun restorePlaybackState() {
+        val generation = queueGeneration
         serviceScope.launch {
-            val restored =
-                withContext(persistenceDispatcher) {
-                    playbackStateStore.restore()
-                } ?: return@launch
+            try {
+                val restored =
+                    withContext(persistenceDispatcher) {
+                        playbackStateStore.restore()
+                    } ?: return@launch
 
-            if (player.mediaItemCount != 0) return@launch
+                // An import/append followed by a clear is still a user decision. A slow restore
+                // must not repopulate that now-empty queue with an older snapshot.
+                if (queueGeneration != generation || player.mediaItemCount != 0) return@launch
 
-            player.repeatMode = restored.repeatMode
-            player.setPlaybackSpeed(restored.playbackSpeed)
-            player.shuffleModeEnabled = restored.shuffleEnabled
-            player.setMediaItems(
-                restored.mediaItems,
-                restored.currentIndex,
-                restored.positionMs,
-            )
-            player.prepare()
-            player.pause()
-            publishWidgetState()
-            requestPlaybackAnalyticsSample()
+                player.repeatMode = restored.repeatMode
+                player.setPlaybackSpeed(restored.playbackSpeed)
+                player.shuffleModeEnabled = restored.shuffleEnabled
+                player.setMediaItems(
+                    restored.mediaItems,
+                    restored.currentIndex,
+                    restored.positionMs,
+                )
+                player.prepare()
+                player.pause()
+                publishWidgetState()
+                requestPlaybackAnalyticsSample()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                queueRestoreError = "上次播放队列恢复失败，请重新启动应用后重试"
+            } finally {
+                if (isActive) {
+                    // Media3 batches PlayerInfo on the application looper. Let its already-queued
+                    // timeline notification precede readiness, including for an empty snapshot.
+                    yield()
+                    queueRestoreComplete = true
+                    publishSourceStatus()
+                }
+            }
         }
     }
 
@@ -235,13 +320,109 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun publishSourceStatus() {
-        val mediaId = player.currentMediaItem?.mediaId
-        val status = mediaId?.let(sourceStatuses::get)
+        val item = player.currentMediaItem
+        val mediaId = item?.mediaId
+        val status = item?.sourcePlaybackKey()?.let(sourceStatuses::get)
         mediaSession?.setSessionExtras(Bundle().apply {
+            putBoolean(SESSION_QUEUE_READY, queueRestoreComplete)
+            putString(SESSION_QUEUE_RESTORE_ERROR, queueRestoreError)
             putString(SESSION_SOURCE_MEDIA_ID, mediaId)
-            putBoolean(SESSION_SOURCE_PREVIEW, status?.first == true)
-            putString(SESSION_SOURCE_ERROR, status?.second)
+            putString(SESSION_SOURCE_PLAYBACK_KEY, item?.sourcePlaybackKey())
+            putBoolean(SESSION_SOURCE_PREVIEW, status?.preview == true)
+            putString(SESSION_SOURCE_ERROR, status?.error)
+            putString(SESSION_SOURCE_NOTICE, sourceQueueNotice)
         })
+    }
+
+    private fun resetUnavailableRecovery() {
+        unavailableSkipJob?.cancel()
+        automaticSkipTargetUid = null
+        unavailableWindowUids.clear()
+        skippedUnavailableCount = 0
+        sourceQueueNotice = null
+        publishSourceStatus()
+    }
+
+    /** Only a provider's explicit unavailability is skippable; transport/configuration failures stop. */
+    private fun skipUnavailableSource(error: PlaybackException) {
+        val failure = sourceResolutionFailure(error) ?: return
+        if (failure.failure.kind != SourceErrorKind.UNAVAILABLE || !player.playWhenReady) return
+        val mediaItem = player.currentMediaItem ?: return
+        val locator = mediaItem.localConfiguration?.uri?.toString()?.let(SourceLocator::parse) ?: return
+        if (failure.locator != locator || mediaItem.mediaId != locator.mediaId) return
+        if (failure.playbackKey != mediaItem.sourcePlaybackKey()) return
+        if ((sourceStatuses[failure.playbackKey]?.requestId ?: 0L) > failure.requestId) return
+
+        val timeline = player.currentTimeline
+        val currentIndex = player.currentMediaItemIndex
+        if (currentIndex !in 0 until timeline.windowCount) return
+        // A prebuffered later period can also fail. Do not advance the current song for that error,
+        // or use a track ID to confuse two occurrences of the same song in the queue.
+        val periodId = (error as? ExoPlaybackException)?.mediaPeriodId ?: return
+        val periodIndex = timeline.getIndexOfPeriod(periodId.periodUid)
+        if (periodIndex == C.INDEX_UNSET ||
+            timeline.getPeriod(periodIndex, Timeline.Period()).windowIndex != currentIndex
+        ) return
+        val failedUid = timeline.getWindow(currentIndex, Timeline.Window()).uid
+        val generation = queueGeneration
+        unavailableSkipJob?.cancel()
+        unavailableSkipJob = serviceScope.launch {
+            // Let the error event finish, then reject an intervening pause, seek, retry or new queue.
+            yield()
+            if (generation != queueGeneration || player.playerError !== error || !player.playWhenReady ||
+                player.currentMediaItemIndex != currentIndex ||
+                currentIndex !in 0 until player.currentTimeline.windowCount ||
+                (sourceStatuses[failure.playbackKey]?.requestId ?: 0L) > failure.requestId ||
+                player.currentTimeline.getWindow(currentIndex, Timeline.Window()).uid != failedUid
+            ) return@launch
+
+            unavailableWindowUids.add(failedUid)
+            sourceStatuses[failure.playbackKey] = SourceResolutionStatus(
+                failure.playbackKey, locator.mediaId, failure.requestId,
+                resolved = true, error = failure.failure.message ?: "歌曲暂时不可播放",
+            )
+            val nextIndex = nextUntriedWindow(currentIndex)
+            if (nextIndex == C.INDEX_UNSET) {
+                sourceQueueNotice = "没有可继续尝试的后续曲目，已停止自动切换；可重试或手动选歌"
+                automaticSkipTargetUid = null
+                player.pause()
+                publishSourceStatus()
+                return@launch
+            }
+
+            skippedUnavailableCount = (skippedUnavailableCount + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val title = mediaItem.mediaMetadata.title?.toString().orEmpty().take(80).ifBlank { "当前曲目" }
+            sourceQueueNotice = "已跳过 $skippedUnavailableCount 首不可播放曲目（最近：$title）"
+            automaticSkipTargetUid = player.currentTimeline.getWindow(nextIndex, Timeline.Window()).uid
+            publishSourceStatus()
+            player.seekToDefaultPosition(nextIndex)
+            player.prepare()
+            // Keep playWhenReady unchanged. A restored/paused queue never starts itself here.
+        }
+    }
+
+    private fun nextUntriedWindow(currentIndex: Int): Int {
+        val timeline = player.currentTimeline
+        val repeatMode = if (player.repeatMode == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else player.repeatMode
+        var candidate = timeline.getNextWindowIndex(currentIndex, repeatMode, player.shuffleModeEnabled)
+        val window = Timeline.Window()
+        repeat(timeline.windowCount) {
+            if (candidate == C.INDEX_UNSET) return C.INDEX_UNSET
+            if (timeline.getWindow(candidate, window).uid !in unavailableWindowUids) return candidate
+            candidate = timeline.getNextWindowIndex(candidate, repeatMode, player.shuffleModeEnabled)
+        }
+        return C.INDEX_UNSET
+    }
+
+    private fun sourceResolutionFailure(error: Throwable): SourceResolutionException? {
+        var cause: Throwable? = error
+        // Platform wrappers have shallow chains; cap traversal in case a custom cause is cyclic.
+        repeat(16) {
+            val current = cause ?: return null
+            if (current is SourceResolutionException) return current
+            cause = current.cause
+        }
+        return null
     }
 
     private fun startPeriodicPositionPersistence() {
@@ -276,8 +457,13 @@ class PlaybackService : MediaSessionService() {
             // Capture the persisted generation before sampling. A clear/replace racing with the
             // following IO writes is rejected inside the repository's DataStore transaction.
             val generation = libraryStateRepository.readListeningDataGeneration()
-            val mediaId = player.currentMediaItem?.mediaId
-            val isPreview = mediaId?.let { sourceStatuses[it]?.first } == true
+            val mediaItem = player.currentMediaItem
+            val mediaId = mediaItem?.mediaId
+            val status = mediaItem?.sourcePlaybackKey()?.let(sourceStatuses::get)
+            val isSource = mediaItem?.localConfiguration?.uri?.scheme == SourceLocator.SCHEME
+            // Until a remote resolution completes, avoid inferring a full listen from cached duration.
+            val isPreview = status?.preview == true || (isSource && status?.resolved != true)
+            if (mediaId != null) sampledPreviews[mediaId] = isPreview
             val batch =
                 playbackAnalyticsSampler.sample(
                     sample =
@@ -298,7 +484,7 @@ class PlaybackService : MediaSessionService() {
             // A tracker may retain a previously known duration; also guard the durable update.
             // Capture the source status on the player thread before switching to IO.
             val progress = batch.progress?.let { update ->
-                if (sourceStatuses[update.mediaId]?.first == true) {
+                if (sampledPreviews[update.mediaId] == true) {
                     update.copy(completed = false, durationMs = 0L)
                 } else update
             }
