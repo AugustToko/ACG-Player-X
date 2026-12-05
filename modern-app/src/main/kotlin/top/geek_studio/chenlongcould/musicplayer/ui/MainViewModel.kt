@@ -6,12 +6,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.geek_studio.chenlongcould.musicplayer.data.AuthorizedFolder
 import top.geek_studio.chenlongcould.musicplayer.data.AuthorizedFolderRepository
 import top.geek_studio.chenlongcould.musicplayer.data.LibraryStateRepository
@@ -35,10 +37,16 @@ import top.geek_studio.chenlongcould.musicplayer.lyrics.LyricsUiState
 import top.geek_studio.chenlongcould.musicplayer.model.Song
 import top.geek_studio.chenlongcould.musicplayer.playback.PlaybackUiState
 import top.geek_studio.chenlongcould.musicplayer.playback.PlayerConnection
+import top.geek_studio.chenlongcould.musicplayer.playback.PreparedSourcePlaylistQueue
+import top.geek_studio.chenlongcould.musicplayer.playback.toMediaItem
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceErrorKind
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceException
 import top.geek_studio.chenlongcould.musicplayer.shortcuts.AppShortcuts
 
 enum class AppDestination {
     LIBRARY,
+    SOURCES,
     NOW_PLAYING,
     SETTINGS,
 }
@@ -130,6 +138,7 @@ class MainViewModel(
     private var loadJob: Job? = null
     private var lyricsJob: Job? = null
     private var folderJob: Job? = null
+    private var filteringJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -312,7 +321,7 @@ class MainViewModel(
 
     fun updateQuery(query: String) {
         _uiState.update { it.copy(query = query) }
-        publishFilteredLibrary()
+        publishFilteredLibrary(debounce = true)
     }
 
     fun showSection(section: LibrarySection) {
@@ -361,6 +370,40 @@ class MainViewModel(
         val visibleQueue = _uiState.value.songs.ifEmpty { library }
         playerConnection.play(song, visibleQueue)
     }
+
+    fun playSourceTrack(track: SourceTrack, queue: List<SourceTrack>) {
+        val index = queue.indexOfFirst { it.sourceId == track.sourceId && it.id == track.id }
+        if (index >= 0) {
+            playerConnection.playMediaItems(queue.map(SourceTrack::toMediaItem), index)
+        } else {
+            playerConnection.playMediaItems(listOf(track.toMediaItem()))
+        }
+        navigateTo(AppDestination.NOW_PLAYING)
+    }
+
+    fun enqueueSourceTrack(track: SourceTrack, playNext: Boolean) =
+        playerConnection.enqueueMediaItem(track.toMediaItem(), playNext)
+
+    fun playSourcePlaylist(queue: PreparedSourcePlaylistQueue) {
+        if (queue.size == 0) return
+        if (!playerConnection.playMediaItems(queue.items, ordered = true)) {
+            throw SourceException(SourceErrorKind.CONFIGURATION,
+                playerConnection.lastCommandError ?: "播放服务暂时无法接收歌单，请稍后重试")
+        }
+        navigateTo(AppDestination.NOW_PLAYING)
+    }
+
+    fun enqueueSourcePlaylist(queue: PreparedSourcePlaylistQueue) {
+        if (queue.size == 0) return
+        if (!playerConnection.enqueueMediaItems(queue.items)) {
+            throw SourceException(SourceErrorKind.CONFIGURATION,
+                playerConnection.lastCommandError ?: "播放服务暂时无法接收歌单，请稍后重试")
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) = playerConnection.setPlaybackSpeed(speed)
+
+    fun retryPlayback() = playerConnection.retryPlayback()
 
     fun togglePlayPause() = playerConnection.togglePlayPause()
 
@@ -479,23 +522,42 @@ class MainViewModel(
         lyricsJob?.cancel()
         lyricsJob =
             viewModelScope.launch {
-                lyricsRepository.delete(mediaId)
-                val resolved = lyricsRepository.resolve(mediaId, mediaUri)
-                val userOffsetMs = lyricsRepository.getUserOffsetMs(mediaId)
                 _uiState.update { state ->
-                    if (state.playback.mediaId == mediaId && state.playback.mediaUri == mediaUri) {
-                        state.copy(
-                            lyrics =
-                                LyricsUiState(
-                                    mediaId = mediaId,
-                                    lines = resolved?.parsed?.lines.orEmpty(),
-                                    fileOffsetMs = resolved?.parsed?.fileOffsetMs ?: 0L,
-                                    userOffsetMs = userOffsetMs,
-                                    source = resolved?.source,
-                                ),
-                        )
-                    } else {
-                        state
+                    if (state.playback.mediaId == mediaId) state.copy(
+                        lyrics = state.lyrics.copy(isLoading = true, errorMessage = null),
+                    ) else state
+                }
+                try {
+                    lyricsRepository.delete(mediaId)
+                    val resolved = lyricsRepository.resolve(mediaId, mediaUri)
+                    val userOffsetMs = lyricsRepository.getUserOffsetMs(mediaId)
+                    _uiState.update { state ->
+                        if (state.playback.mediaId == mediaId && state.playback.mediaUri == mediaUri) {
+                            state.copy(
+                                lyrics =
+                                    LyricsUiState(
+                                        mediaId = mediaId,
+                                        lines = resolved?.parsed?.lines.orEmpty(),
+                                        fileOffsetMs = resolved?.parsed?.fileOffsetMs ?: 0L,
+                                        userOffsetMs = userOffsetMs,
+                                        source = resolved?.source,
+                                    ),
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    _uiState.update { state ->
+                        if (state.playback.mediaId == mediaId && state.playback.mediaUri == mediaUri) {
+                            state.copy(lyrics = LyricsUiState(
+                                mediaId = mediaId,
+                                userOffsetMs = lyricsRepository.getUserOffsetMs(mediaId),
+                                errorMessage = "歌词回退失败，请检查音乐源或重新导入 LRC",
+                            ))
+                        } else state
                     }
                 }
             }
@@ -516,6 +578,7 @@ class MainViewModel(
         loadJob?.cancel()
         lyricsJob?.cancel()
         folderJob?.cancel()
+        filteringJob?.cancel()
         stopLibraryObserver()
         playerConnection.close()
         super.onCleared()
@@ -587,6 +650,7 @@ class MainViewModel(
 
     private fun clearLibrary() {
         loadJob?.cancel()
+        filteringJob?.cancel()
         library = emptyList()
         hasLoadedLibrary = false
         _uiState.update {
@@ -695,96 +759,115 @@ class MainViewModel(
         observerRefreshJob = null
     }
 
-    private fun publishFilteredLibrary() {
+    private fun publishFilteredLibrary(debounce: Boolean = false) {
+        filteringJob?.cancel()
         val current = _uiState.value
-        val sectionSongs =
-            when (current.section) {
-                LibrarySection.FAVORITES ->
-                    library.filter { it.id.toString() in current.favoriteMediaIds }
+        val library = this.library
+        filteringJob = viewModelScope.launch {
+            if (debounce) delay(180L)
+            val filtered = withContext(Dispatchers.Default) {
+                val sectionSongs =
+                    when (current.section) {
+                        LibrarySection.FAVORITES ->
+                            library.filter { it.id.toString() in current.favoriteMediaIds }
 
-                LibrarySection.RECENT ->
-                    resolveRecentSongs(
-                        songs = library,
-                        recentMediaIds = current.recentMediaIds,
-                    )
+                        LibrarySection.RECENT ->
+                            resolveRecentSongs(
+                                songs = library,
+                                recentMediaIds = current.recentMediaIds,
+                            )
 
-                LibrarySection.RECENT_WEEK ->
-                    resolveRecentlyPlayedWithin(
-                        songs = library,
-                        playbackStats = current.playbackStats,
-                        nowMs = System.currentTimeMillis(),
-                    )
+                        LibrarySection.RECENT_WEEK ->
+                            resolveRecentlyPlayedWithin(
+                                songs = library,
+                                playbackStats = current.playbackStats,
+                                nowMs = System.currentTimeMillis(),
+                            )
 
-                LibrarySection.RECENTLY_ADDED ->
-                    resolveRecentlyAddedSongs(library)
+                        LibrarySection.RECENTLY_ADDED ->
+                            resolveRecentlyAddedSongs(library)
 
-                LibrarySection.MOST_PLAYED ->
-                    resolveMostPlayedSongs(
-                        songs = library,
-                        playbackStats = current.playbackStats,
-                    )
+                        LibrarySection.MOST_PLAYED ->
+                            resolveMostPlayedSongs(
+                                songs = library,
+                                playbackStats = current.playbackStats,
+                            )
 
-                LibrarySection.IN_PROGRESS ->
-                    resolveInProgressSongs(
-                        songs = library,
-                        playbackStats = current.playbackStats,
-                    )
+                        LibrarySection.IN_PROGRESS ->
+                            resolveInProgressSongs(
+                                songs = library,
+                                playbackStats = current.playbackStats,
+                            )
 
-                LibrarySection.COMPLETED ->
-                    resolveCompletedSongs(
-                        songs = library,
-                        playbackStats = current.playbackStats,
-                    )
+                        LibrarySection.COMPLETED ->
+                            resolveCompletedSongs(
+                                songs = library,
+                                playbackStats = current.playbackStats,
+                            )
 
-                LibrarySection.LONG_FORM ->
-                    resolveLongFormSongs(library)
+                        LibrarySection.LONG_FORM ->
+                            resolveLongFormSongs(library)
 
-                LibrarySection.UNPLAYED ->
-                    resolveUnplayedSongs(
-                        songs = library,
-                        playbackStats = current.playbackStats,
-                    )
+                        LibrarySection.UNPLAYED ->
+                            resolveUnplayedSongs(
+                                songs = library,
+                                playbackStats = current.playbackStats,
+                            )
 
-                else ->
-                    when (val filter = current.activeFilter) {
-                        null -> library
                         else ->
-                            library.filter { song ->
-                                when (filter.type) {
-                                    CollectionType.ALBUM -> song.album == filter.value
-                                    CollectionType.ARTIST -> song.artist == filter.value
-                                    CollectionType.FOLDER -> song.folderPath == filter.value
-                                }
+                            when (val filter = current.activeFilter) {
+                                null -> library
+                                else ->
+                                    library.filter { song ->
+                                        when (filter.type) {
+                                            CollectionType.ALBUM -> song.album == filter.value
+                                            CollectionType.ARTIST -> song.artist == filter.value
+                                            CollectionType.FOLDER -> song.folderPath == filter.value
+                                        }
+                                    }
                             }
                     }
-            }
-        val visibleSongs = filterSongs(sectionSongs, current.query)
-        val availableStats =
-            library.mapNotNull { song ->
-                current.playbackStats[song.id.toString()]
-            }
-        val playedSongCount = availableStats.count { it.playCount > 0 }
-        val totalPlayCount = availableStats.sumOf { it.playCount.toLong() }
-        val completedSongCount = availableStats.count { it.completedCount > 0 }
-        val totalCompletedCount = availableStats.sumOf { it.completedCount.toLong() }
-        val inProgressSongCount = availableStats.count(PlaybackStats::isInProgress)
-        val totalListenTimeMs =
-            availableStats.fold(0L) { total, stats ->
-                saturatingAdd(total, stats.totalListenTimeMs)
-            }
+                val visibleSongs = filterSongs(sectionSongs, current.query)
+                val availableStats =
+                    library.mapNotNull { song ->
+                        current.playbackStats[song.id.toString()]
+                    }
+                val playedSongCount = availableStats.count { it.playCount > 0 }
+                val totalPlayCount = availableStats.sumOf { it.playCount.toLong() }
+                val completedSongCount = availableStats.count { it.completedCount > 0 }
+                val totalCompletedCount = availableStats.sumOf { it.completedCount.toLong() }
+                val inProgressSongCount = availableStats.count(PlaybackStats::isInProgress)
+                val totalListenTimeMs =
+                    availableStats.fold(0L) { total, stats ->
+                        saturatingAdd(total, stats.totalListenTimeMs)
+                    }
 
-        _uiState.update {
-            it.copy(
-                songs = visibleSongs,
-                totalSongCount = library.size,
-                playedSongCount = playedSongCount,
-                unplayedSongCount = (library.size - playedSongCount).coerceAtLeast(0),
-                inProgressSongCount = inProgressSongCount,
-                completedSongCount = completedSongCount,
-                totalPlayCount = totalPlayCount,
-                totalCompletedCount = totalCompletedCount,
-                totalListenTimeMs = totalListenTimeMs,
-            )
+                current.copy(
+                    songs = visibleSongs,
+                    totalSongCount = library.size,
+                    playedSongCount = playedSongCount,
+                    unplayedSongCount = (library.size - playedSongCount).coerceAtLeast(0),
+                    inProgressSongCount = inProgressSongCount,
+                    completedSongCount = completedSongCount,
+                    totalPlayCount = totalPlayCount,
+                    totalCompletedCount = totalCompletedCount,
+                    totalListenTimeMs = totalListenTimeMs,
+                )
+            }
+            // Copy only derived library fields: newer playback/lyrics/UI state must not be replaced.
+            _uiState.update {
+                it.copy(
+                    songs = filtered.songs,
+                    totalSongCount = filtered.totalSongCount,
+                    playedSongCount = filtered.playedSongCount,
+                    unplayedSongCount = filtered.unplayedSongCount,
+                    inProgressSongCount = filtered.inProgressSongCount,
+                    completedSongCount = filtered.completedSongCount,
+                    totalPlayCount = filtered.totalPlayCount,
+                    totalCompletedCount = filtered.totalCompletedCount,
+                    totalListenTimeMs = filtered.totalListenTimeMs,
+                )
+            }
         }
     }
 

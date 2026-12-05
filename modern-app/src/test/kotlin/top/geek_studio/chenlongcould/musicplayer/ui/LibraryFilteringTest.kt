@@ -25,6 +25,12 @@ class LibraryFilteringTest {
         assertEquals(listOf(songs[2]), filterSongs(songs, "fullmetal"))
     }
 
+    @Test
+    fun queryMatchesDisplayFilenameWhenTagsUseADifferentTitle() {
+        val track = songs.first().copy(displayName = "Fate_Stay_Night_OP.FLAC")
+        assertEquals(listOf(track), filterSongs(listOf(track), "fate_stay"))
+    }
+
     private fun song(
         id: Long,
         title: String,

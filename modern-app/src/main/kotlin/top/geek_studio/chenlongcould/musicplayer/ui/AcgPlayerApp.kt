@@ -28,7 +28,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -44,6 +46,7 @@ private val AppDestination.label: String
     get() =
         when (this) {
             AppDestination.LIBRARY -> "音乐库"
+            AppDestination.SOURCES -> "音乐源"
             AppDestination.NOW_PLAYING -> "播放"
             AppDestination.SETTINGS -> "设置"
         }
@@ -52,6 +55,7 @@ private val AppDestination.glyph: String
     get() =
         when (this) {
             AppDestination.LIBRARY -> "♫"
+            AppDestination.SOURCES -> "◎"
             AppDestination.NOW_PLAYING -> "▶"
             AppDestination.SETTINGS -> "⚙"
         }
@@ -419,6 +423,7 @@ private fun AppContent(
     onExportPlaylist: (UserPlaylist) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val sourcePageState = rememberSaveableStateHolder()
     if (playlistsVisible) {
         Column(modifier.fillMaxSize()) {
             PlaylistTransferBar(
@@ -478,6 +483,7 @@ private fun AppContent(
         }
     } else {
         DestinationContent(
+            sourcePageState = sourcePageState,
             destination = destination,
             state = state,
             viewModel = viewModel,
@@ -494,6 +500,7 @@ private fun AppContent(
 
 @Composable
 private fun DestinationContent(
+    sourcePageState: SaveableStateHolder,
     destination: AppDestination,
     state: MainUiState,
     viewModel: MainViewModel,
@@ -527,6 +534,22 @@ private fun DestinationContent(
             )
         }
 
+        AppDestination.SOURCES -> {
+            val sourcesViewModel: SourcesViewModel = viewModel()
+            val sourcesState by sourcesViewModel.uiState.collectAsStateWithLifecycle()
+            sourcePageState.SaveableStateProvider(AppDestination.SOURCES.name) {
+                SourcesScreen(
+                    state = sourcesState,
+                    viewModel = sourcesViewModel,
+                    onPlay = viewModel::playSourceTrack,
+                    onEnqueue = viewModel::enqueueSourceTrack,
+                    modifier = modifier,
+                    onPlayPlaylist = viewModel::playSourcePlaylist,
+                    onEnqueuePlaylist = viewModel::enqueueSourcePlaylist,
+                )
+            }
+        }
+
         AppDestination.NOW_PLAYING -> {
             NowPlayingScreen(
                 playback = state.playback,
@@ -545,6 +568,8 @@ private fun DestinationContent(
                 onMoveQueueItem = viewModel::moveQueueItem,
                 onRemoveQueueItem = viewModel::removeQueueItem,
                 onClearQueue = viewModel::clearQueue,
+                onRetry = viewModel::retryPlayback,
+                onPlaybackSpeedChange = viewModel::setPlaybackSpeed,
                 modifier = modifier,
             )
         }

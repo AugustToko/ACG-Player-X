@@ -12,6 +12,7 @@ fun filterSongs(
 
     return songs.filter { song ->
         song.title.contains(normalized, ignoreCase = true) ||
+            song.displayName.contains(normalized, ignoreCase = true) ||
             song.artist.contains(normalized, ignoreCase = true) ||
             song.album.contains(normalized, ignoreCase = true) ||
             song.folderName.contains(normalized, ignoreCase = true) ||

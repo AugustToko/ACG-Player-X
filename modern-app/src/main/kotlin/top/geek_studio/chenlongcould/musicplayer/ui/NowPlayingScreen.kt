@@ -47,6 +47,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
 import top.geek_studio.chenlongcould.musicplayer.lyrics.LyricsUiState
 import top.geek_studio.chenlongcould.musicplayer.lyrics.activeLyricIndex
 import top.geek_studio.chenlongcould.musicplayer.lyrics.effectiveTimestampMs
@@ -83,6 +87,8 @@ fun NowPlayingScreen(
     onMoveQueueItem: (Int, Int) -> Unit,
     onRemoveQueueItem: (Int) -> Unit,
     onClearQueue: () -> Unit,
+    onRetry: () -> Unit = {},
+    onPlaybackSpeedChange: (Float) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedPane by rememberSaveable { mutableStateOf(PlayerPane.COVER) }
@@ -98,7 +104,7 @@ fun NowPlayingScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = playback.album.ifBlank { "本地音乐" },
+                        text = playback.album.ifBlank { if (playback.mediaUri?.scheme == SourceLocator.SCHEME) "在线音乐" else "本地音乐" },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -106,12 +112,47 @@ fun NowPlayingScreen(
                     )
                 }
             },
+            actions = {
+                if (playback.mediaUri?.scheme == SourceLocator.SCHEME) {
+                    val locator = remember(playback.mediaUri, playback.mediaId) {
+                        SourceLocator.parse(playback.mediaUri.toString())?.takeIf { it.mediaId == playback.mediaId }
+                    }
+                    if (locator != null) {
+                        PlayingSourceFavorite(
+                            locator, playback.title, playback.artist, playback.album,
+                            if (playback.isPreview) 0L else playback.durationMs.coerceAtLeast(0L),
+                        )
+                    }
+                }
+            },
         )
 
+        playback.errorMessage?.let { message ->
+            Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = onRetry) { Text("重试播放") }
+                }
+            }
+        }
+        playback.sourceNotice?.let { message ->
+            Text(
+                message,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         if (playback.mediaId == null) {
             EmptyPlayer()
             return
         }
+        if (playback.isPreview) Text(
+            "当前播放的是试听片段，完整播放取决于音乐服务的授权",
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall,
+        )
 
         PlayerPaneSelector(
             selected = selectedPane,
@@ -128,6 +169,7 @@ fun NowPlayingScreen(
                     onNext = onNext,
                     onShuffle = onShuffle,
                     onRepeat = onRepeat,
+                    onPlaybackSpeedChange = onPlaybackSpeedChange,
                 )
             }
 
@@ -153,6 +195,36 @@ fun NowPlayingScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun PlayingSourceFavorite(locator: SourceLocator, title: String, artist: String, album: String, durationMs: Long) {
+    val sources: SourcesViewModel = viewModel()
+    val state by sources.uiState.collectAsStateWithLifecycle()
+    val mediaId = locator.mediaId
+    val error = state.savedError
+    var showError by remember(locator) { mutableStateOf(false) }
+    if (error == null) {
+        SourceFavoriteButton(
+            title = title,
+            isFavorite = mediaId in state.savedIds,
+            favoriteEnabled = state.savedReady && mediaId !in state.pendingFavoriteIds,
+            onSetFavorite = { favorite ->
+                sources.setFavorite(SourceTrack(locator.sourceId, locator.trackId, title, artist, album, durationMs), favorite)
+            },
+        )
+    } else {
+        TextButton(onClick = { showError = true }) { Text("收藏异常") }
+        if (showError) AlertDialog(
+            onDismissRequest = { showError = false },
+            title = { Text("在线收藏") },
+            text = { Text(error) },
+            confirmButton = {
+                TextButton(onClick = { showError = false; sources.reloadFavorites() }) { Text("重新读取") }
+            },
+            dismissButton = { TextButton(onClick = { showError = false }) { Text("关闭") } },
+        )
     }
 }
 
@@ -197,6 +269,7 @@ private fun CoverPane(
     onNext: () -> Unit,
     onShuffle: () -> Unit,
     onRepeat: () -> Unit,
+    onPlaybackSpeedChange: (Float) -> Unit,
 ) {
     Column(
         modifier =
@@ -259,6 +332,19 @@ private fun CoverPane(
             onRepeat = onRepeat,
         )
 
+        if (playback.isBuffering) Row(Modifier.padding(top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Text("正在缓冲…", style = MaterialTheme.typography.labelMedium)
+        }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
+                FilterChip(selected = playback.playbackSpeed == speed, onClick = { onPlaybackSpeedChange(speed) },
+                    label = { Text(if (speed == 1f) "标准速度" else "${speed}×") })
+            }
+        }
+
         Spacer(Modifier.height(30.dp))
         HorizontalDivider()
         Spacer(Modifier.height(22.dp))
@@ -280,8 +366,8 @@ private fun CoverPane(
                     fontWeight = FontWeight.Bold,
                 )
                 StatusLine(
-                    label = "媒体会话",
-                    value = if (playback.isConnected) "已连接" else "正在连接",
+                    label = "音频来源",
+                    value = if (playback.mediaUri?.scheme == SourceLocator.SCHEME) "在线音乐源" else "本地音乐库",
                 )
                 StatusLine(
                     label = "播放队列",

@@ -1,15 +1,21 @@
 package top.geek_studio.chenlongcould.musicplayer.playback
 
 import android.content.Intent
+import android.os.Bundle
 import android.os.SystemClock
 import androidx.glance.appwidget.updateAll
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,11 +27,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import top.geek_studio.chenlongcould.musicplayer.data.LibraryStateRepository
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceErrorKind
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceRepository
 import top.geek_studio.chenlongcould.musicplayer.widget.PlaybackWidget
 import top.geek_studio.chenlongcould.musicplayer.widget.PlaybackWidgetStateStore
 import top.geek_studio.chenlongcould.musicplayer.widget.toPlaybackWidgetState
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     private val serviceScope =
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -37,17 +48,78 @@ class PlaybackService : MediaSessionService() {
     private lateinit var playbackWidgetStateStore: PlaybackWidgetStateStore
     private lateinit var libraryStateRepository: LibraryStateRepository
     private var mediaSession: MediaSession? = null
+    private var committedPositions: PersistedQueuePositions? = null
     private var queueSaveJob: Job? = null
     private var positionSaveJob: Job? = null
     private var widgetUpdateJob: Job? = null
     private var analyticsLoopJob: Job? = null
+    private val sourceStatuses = object : LinkedHashMap<String, SourceResolutionStatus>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SourceResolutionStatus>?): Boolean =
+            size > 64
+    }
+    // Analytics can flush the previous song after a transition. Only statuses actually sampled
+    // while current affect that song's history, never a prebuffered duplicate's status.
+    private val sampledPreviews = object : LinkedHashMap<String, Boolean>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > 64
+    }
+    private var queueGeneration = 0L
+    private var queueRestoreComplete = false
+    private var queueRestoreError: String? = null
+    private var unavailableSkipJob: Job? = null
+    private val unavailableWindowUids = HashSet<Any>()
+    private var automaticSkipTargetUid: Any? = null
+    private var skippedUnavailableCount = 0
+    private var sourceQueueNotice: String? = null
+    private var lastPlayWhenReady = false
 
     private val playerListener =
         object : Player.Listener {
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                    queueGeneration++
+                    resetUnavailableRecovery()
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                if (automaticSkipTargetUid != null && newPosition.windowUid == automaticSkipTargetUid) {
+                    automaticSkipTargetUid = null
+                } else {
+                    // A manual seek/retry starts a new attempt rather than inheriting a failed pass.
+                    resetUnavailableRecovery()
+                }
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                val resumed = playWhenReady && !lastPlayWhenReady
+                lastPlayWhenReady = playWhenReady
+                if (resumed) {
+                    resetUnavailableRecovery()
+                } else if (!playWhenReady) {
+                    unavailableSkipJob?.cancel()
+                    automaticSkipTargetUid = null
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                // Bound a consecutive failure pass, while allowing later deliberate repeat cycles.
+                if (isPlaying) unavailableWindowUids.clear()
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                skipUnavailableSource(error)
+            }
+
             override fun onMediaItemTransition(
                 mediaItem: MediaItem?,
                 reason: Int,
             ) {
+                publishSourceStatus()
                 playbackAnalyticsSampler.onMediaItemTransition()
                 requestPlaybackAnalyticsSample()
             }
@@ -63,6 +135,7 @@ class PlaybackService : MediaSessionService() {
                     events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION) ||
                     events.contains(Player.EVENT_POSITION_DISCONTINUITY) ||
                     events.contains(Player.EVENT_REPEAT_MODE_CHANGED) ||
+                    events.contains(Player.EVENT_PLAYBACK_PARAMETERS_CHANGED) ||
                     events.contains(Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED) ||
                     events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED)
                 ) {
@@ -101,6 +174,18 @@ class PlaybackService : MediaSessionService() {
 
         player =
             ExoPlayer.Builder(this)
+                .setMediaSourceFactory(
+                    DefaultMediaSourceFactory(
+                        sourceMediaDataSourceFactory(this, SourceRepository(this)) { status ->
+                            serviceScope.launch {
+                                val previous = sourceStatuses[status.playbackKey]
+                                if (previous != null && status.requestId < previous.requestId) return@launch
+                                sourceStatuses[status.playbackKey] = status
+                                publishSourceStatus()
+                            }
+                        },
+                    ),
+                )
                 .build()
                 .apply {
                     setAudioAttributes(audioAttributes, true)
@@ -112,6 +197,9 @@ class PlaybackService : MediaSessionService() {
             MediaSession.Builder(this, player)
                 .build()
 
+        // A controller may connect while restore is reading preferences. Publish the barrier
+        // before exposing the session so append commands cannot mistake that state for no queue.
+        publishSourceStatus()
         publishWidgetState()
         restorePlaybackState()
         startPeriodicPositionPersistence()
@@ -123,17 +211,18 @@ class PlaybackService : MediaSessionService() {
     ): MediaSession? = mediaSession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        playbackStateStore.savePositionAsync(player.capturePositionSnapshot())
+        persistPosition(lifecycleWrites)
         requestPlaybackAnalyticsSample()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        unavailableSkipJob?.cancel()
         queueSaveJob?.cancel()
         positionSaveJob?.cancel()
         widgetUpdateJob?.cancel()
         analyticsLoopJob?.cancel()
-        playbackStateStore.savePositionAsync(player.capturePositionSnapshot())
+        persistPosition(lifecycleWrites)
         playbackWidgetStateStore.write(
             player.toPlaybackWidgetState().copy(isPlaying = false),
         )
@@ -146,57 +235,75 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun restorePlaybackState() {
+        val generation = queueGeneration
         serviceScope.launch {
-            val restored =
-                withContext(Dispatchers.IO) {
-                    playbackStateStore.restore()
-                } ?: return@launch
+            try {
+                val restored =
+                    withContext(persistenceDispatcher) {
+                        playbackStateStore.restore()
+                    } ?: return@launch
 
-            if (player.mediaItemCount != 0) return@launch
+                // An import/append followed by a clear is still a user decision. A slow restore
+                // must not repopulate that now-empty queue with an older snapshot.
+                if (queueGeneration != generation || player.mediaItemCount != 0) return@launch
 
-            player.repeatMode = restored.repeatMode
-            player.shuffleModeEnabled = restored.shuffleEnabled
-            player.setMediaItems(
-                restored.mediaItems,
-                restored.currentIndex,
-                restored.positionMs,
-            )
-            player.prepare()
-            player.pause()
-            publishWidgetState()
-            requestPlaybackAnalyticsSample()
+                player.repeatMode = restored.repeatMode
+                player.setPlaybackSpeed(restored.playbackSpeed)
+                player.shuffleModeEnabled = restored.shuffleEnabled
+                player.setMediaItems(
+                    restored.mediaItems,
+                    restored.currentIndex,
+                    restored.positionMs,
+                )
+                player.prepare()
+                player.pause()
+                publishWidgetState()
+                requestPlaybackAnalyticsSample()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                queueRestoreError = "上次播放队列恢复失败，请重新启动应用后重试"
+            } finally {
+                if (isActive) {
+                    // Media3 batches PlayerInfo on the application looper. Let its already-queued
+                    // timeline notification precede readiness, including for an empty snapshot.
+                    yield()
+                    queueRestoreComplete = true
+                    publishSourceStatus()
+                }
+            }
         }
     }
 
     private fun persistQueue() {
+        committedPositions = null
+        positionSaveJob?.cancel()
         queueSaveJob?.cancel()
         queueSaveJob =
             serviceScope.launch {
                 delay(QUEUE_SAVE_DEBOUNCE_MS)
                 // Capture after the debounce so rapid repeat/shuffle changes cannot be overwritten
                 // by the stale state that existed when the timeline event first arrived.
-                val snapshot = player.captureQueueSnapshot()
+                val captured = player.captureQueueSnapshot()
                 val queuePersisted =
-                    withContext(Dispatchers.IO) {
-                        playbackStateStore.saveQueue(snapshot)
+                    withContext(persistenceDispatcher) {
+                        playbackStateStore.saveQueue(captured.snapshot)
                     }
                 // Capture once more after the durable queue write. This closes the small window in
                 // which playback modes can change while SharedPreferences is committing the queue.
                 if (queuePersisted) {
+                    committedPositions = captured.positions
                     persistPosition()
                 }
             }
     }
 
-    private fun persistPosition() {
-        val snapshot = player.capturePositionSnapshot()
+    private fun persistPosition(scope: CoroutineScope = serviceScope) {
+        val snapshot = committedPositions?.capture(player) ?: return
         positionSaveJob?.cancel()
-        positionSaveJob =
-            serviceScope.launch {
-                withContext(Dispatchers.IO) {
-                    playbackStateStore.savePosition(snapshot)
-                }
-            }
+        positionSaveJob = scope.launch(persistenceDispatcher) {
+            playbackStateStore.savePosition(snapshot)
+        }
     }
 
     private fun publishWidgetState() {
@@ -210,6 +317,112 @@ class PlaybackService : MediaSessionService() {
                 }
                 PlaybackWidget().updateAll(this@PlaybackService)
             }
+    }
+
+    private fun publishSourceStatus() {
+        val item = player.currentMediaItem
+        val mediaId = item?.mediaId
+        val status = item?.sourcePlaybackKey()?.let(sourceStatuses::get)
+        mediaSession?.setSessionExtras(Bundle().apply {
+            putBoolean(SESSION_QUEUE_READY, queueRestoreComplete)
+            putString(SESSION_QUEUE_RESTORE_ERROR, queueRestoreError)
+            putString(SESSION_SOURCE_MEDIA_ID, mediaId)
+            putString(SESSION_SOURCE_PLAYBACK_KEY, item?.sourcePlaybackKey())
+            putBoolean(SESSION_SOURCE_PREVIEW, status?.preview == true)
+            putString(SESSION_SOURCE_ERROR, status?.error)
+            putString(SESSION_SOURCE_NOTICE, sourceQueueNotice)
+        })
+    }
+
+    private fun resetUnavailableRecovery() {
+        unavailableSkipJob?.cancel()
+        automaticSkipTargetUid = null
+        unavailableWindowUids.clear()
+        skippedUnavailableCount = 0
+        sourceQueueNotice = null
+        publishSourceStatus()
+    }
+
+    /** Only a provider's explicit unavailability is skippable; transport/configuration failures stop. */
+    private fun skipUnavailableSource(error: PlaybackException) {
+        val failure = sourceResolutionFailure(error) ?: return
+        if (failure.failure.kind != SourceErrorKind.UNAVAILABLE || !player.playWhenReady) return
+        val mediaItem = player.currentMediaItem ?: return
+        val locator = mediaItem.localConfiguration?.uri?.toString()?.let(SourceLocator::parse) ?: return
+        if (failure.locator != locator || mediaItem.mediaId != locator.mediaId) return
+        if (failure.playbackKey != mediaItem.sourcePlaybackKey()) return
+        if ((sourceStatuses[failure.playbackKey]?.requestId ?: 0L) > failure.requestId) return
+
+        val timeline = player.currentTimeline
+        val currentIndex = player.currentMediaItemIndex
+        if (currentIndex !in 0 until timeline.windowCount) return
+        // A prebuffered later period can also fail. Do not advance the current song for that error,
+        // or use a track ID to confuse two occurrences of the same song in the queue.
+        val periodId = (error as? ExoPlaybackException)?.mediaPeriodId ?: return
+        val periodIndex = timeline.getIndexOfPeriod(periodId.periodUid)
+        if (periodIndex == C.INDEX_UNSET ||
+            timeline.getPeriod(periodIndex, Timeline.Period()).windowIndex != currentIndex
+        ) return
+        val failedUid = timeline.getWindow(currentIndex, Timeline.Window()).uid
+        val generation = queueGeneration
+        unavailableSkipJob?.cancel()
+        unavailableSkipJob = serviceScope.launch {
+            // Let the error event finish, then reject an intervening pause, seek, retry or new queue.
+            yield()
+            if (generation != queueGeneration || player.playerError !== error || !player.playWhenReady ||
+                player.currentMediaItemIndex != currentIndex ||
+                currentIndex !in 0 until player.currentTimeline.windowCount ||
+                (sourceStatuses[failure.playbackKey]?.requestId ?: 0L) > failure.requestId ||
+                player.currentTimeline.getWindow(currentIndex, Timeline.Window()).uid != failedUid
+            ) return@launch
+
+            unavailableWindowUids.add(failedUid)
+            sourceStatuses[failure.playbackKey] = SourceResolutionStatus(
+                failure.playbackKey, locator.mediaId, failure.requestId,
+                resolved = true, error = failure.failure.message ?: "歌曲暂时不可播放",
+            )
+            val nextIndex = nextUntriedWindow(currentIndex)
+            if (nextIndex == C.INDEX_UNSET) {
+                sourceQueueNotice = "没有可继续尝试的后续曲目，已停止自动切换；可重试或手动选歌"
+                automaticSkipTargetUid = null
+                player.pause()
+                publishSourceStatus()
+                return@launch
+            }
+
+            skippedUnavailableCount = (skippedUnavailableCount + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val title = mediaItem.mediaMetadata.title?.toString().orEmpty().take(80).ifBlank { "当前曲目" }
+            sourceQueueNotice = "已跳过 $skippedUnavailableCount 首不可播放曲目（最近：$title）"
+            automaticSkipTargetUid = player.currentTimeline.getWindow(nextIndex, Timeline.Window()).uid
+            publishSourceStatus()
+            player.seekToDefaultPosition(nextIndex)
+            player.prepare()
+            // Keep playWhenReady unchanged. A restored/paused queue never starts itself here.
+        }
+    }
+
+    private fun nextUntriedWindow(currentIndex: Int): Int {
+        val timeline = player.currentTimeline
+        val repeatMode = if (player.repeatMode == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else player.repeatMode
+        var candidate = timeline.getNextWindowIndex(currentIndex, repeatMode, player.shuffleModeEnabled)
+        val window = Timeline.Window()
+        repeat(timeline.windowCount) {
+            if (candidate == C.INDEX_UNSET) return C.INDEX_UNSET
+            if (timeline.getWindow(candidate, window).uid !in unavailableWindowUids) return candidate
+            candidate = timeline.getNextWindowIndex(candidate, repeatMode, player.shuffleModeEnabled)
+        }
+        return C.INDEX_UNSET
+    }
+
+    private fun sourceResolutionFailure(error: Throwable): SourceResolutionException? {
+        var cause: Throwable? = error
+        // Platform wrappers have shallow chains; cap traversal in case a custom cause is cyclic.
+        repeat(16) {
+            val current = cause ?: return null
+            if (current is SourceResolutionException) return current
+            cause = current.cause
+        }
+        return null
     }
 
     private fun startPeriodicPositionPersistence() {
@@ -244,19 +457,37 @@ class PlaybackService : MediaSessionService() {
             // Capture the persisted generation before sampling. A clear/replace racing with the
             // following IO writes is rejected inside the repository's DataStore transaction.
             val generation = libraryStateRepository.readListeningDataGeneration()
+            val mediaItem = player.currentMediaItem
+            val mediaId = mediaItem?.mediaId
+            val status = mediaItem?.sourcePlaybackKey()?.let(sourceStatuses::get)
+            val isSource = mediaItem?.localConfiguration?.uri?.scheme == SourceLocator.SCHEME
+            // Until a remote resolution completes, avoid inferring a full listen from cached duration.
+            val isPreview = status?.preview == true || (isSource && status?.resolved != true)
+            if (mediaId != null) sampledPreviews[mediaId] = isPreview
             val batch =
                 playbackAnalyticsSampler.sample(
                     sample =
                         PlaybackProgressSample(
-                            mediaId = player.currentMediaItem?.mediaId,
+                            mediaId = mediaId,
                             positionMs = player.currentPosition,
-                            durationMs = player.duration,
+                            // Finishing a preview must not mark the complete song as listened through.
+                            durationMs = if (isPreview) {
+                                C.TIME_UNSET
+                            } else player.duration,
                             isPlaying = player.isPlaying,
                             elapsedRealtimeMs = SystemClock.elapsedRealtime(),
                             wallClockMs = System.currentTimeMillis(),
                         ),
                     currentGeneration = generation,
                 ) ?: return
+
+            // A tracker may retain a previously known duration; also guard the durable update.
+            // Capture the source status on the player thread before switching to IO.
+            val progress = batch.progress?.let { update ->
+                if (sampledPreviews[update.mediaId] == true) {
+                    update.copy(completed = false, durationMs = 0L)
+                } else update
+            }
 
             withContext(Dispatchers.IO) {
                 batch.playedMediaId?.let { mediaId ->
@@ -266,7 +497,7 @@ class PlaybackService : MediaSessionService() {
                         expectedGeneration = batch.generation,
                     )
                 }
-                batch.progress?.let { update ->
+                progress?.let { update ->
                     libraryStateRepository.recordProgress(
                         update = update,
                         expectedGeneration = batch.generation,
@@ -277,6 +508,9 @@ class PlaybackService : MediaSessionService() {
     }
 
     private companion object {
+        // Keep final writes ordered with restores when Android recreates the service.
+        val persistenceDispatcher = Dispatchers.IO.limitedParallelism(1)
+        val lifecycleWrites = CoroutineScope(persistenceDispatcher)
         const val QUEUE_SAVE_DEBOUNCE_MS = 300L
         const val WIDGET_UPDATE_DEBOUNCE_MS = 180L
         const val POSITION_SAVE_INTERVAL_MS = 5_000L

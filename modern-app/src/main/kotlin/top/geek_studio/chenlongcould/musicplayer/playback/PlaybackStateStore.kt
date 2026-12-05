@@ -1,16 +1,18 @@
 package top.geek_studio.chenlongcould.musicplayer.playback
 
+import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
-import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import org.json.JSONArray
 import org.json.JSONObject
 import top.geek_studio.chenlongcould.musicplayer.model.MEDIA_EXTRA_CONTENT_URI
 import top.geek_studio.chenlongcould.musicplayer.model.MEDIA_EXTRA_FOLDER_PATH
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
 
 data class PersistedQueueItem(
     val mediaId: String,
@@ -28,6 +30,7 @@ data class PlaybackQueueSnapshot(
     val positionMs: Long,
     val repeatMode: Int,
     val shuffleEnabled: Boolean,
+    val playbackSpeed: Float = 1f,
 )
 
 data class PlaybackPositionSnapshot(
@@ -35,6 +38,7 @@ data class PlaybackPositionSnapshot(
     val positionMs: Long,
     val repeatMode: Int,
     val shuffleEnabled: Boolean,
+    val playbackSpeed: Float = 1f,
 )
 
 data class RestoredPlaybackState(
@@ -43,6 +47,7 @@ data class RestoredPlaybackState(
     val positionMs: Long,
     val repeatMode: Int,
     val shuffleEnabled: Boolean,
+    val playbackSpeed: Float = 1f,
 )
 
 class PlaybackStateStore(
@@ -70,7 +75,7 @@ class PlaybackStateStore(
                             .put(KEY_TITLE, item.title)
                             .put(KEY_ARTIST, item.artist)
                             .put(KEY_ALBUM, item.album)
-                            .put(KEY_ARTWORK_URI, item.artworkUri.orEmpty())
+                            .put(KEY_ARTWORK_URI, durableArtworkUri(item.contentUri, item.artworkUri)?.toString())
                             .put(KEY_FOLDER_PATH, item.folderPath.orEmpty()),
                     )
                 }
@@ -82,6 +87,7 @@ class PlaybackStateStore(
             .putLong(KEY_POSITION_MS, snapshot.positionMs)
             .putInt(KEY_REPEAT_MODE, snapshot.repeatMode)
             .putBoolean(KEY_SHUFFLE_ENABLED, snapshot.shuffleEnabled)
+            .putFloat(KEY_PLAYBACK_SPEED, snapshot.playbackSpeed)
             .commit()
     }
 
@@ -94,22 +100,8 @@ class PlaybackStateStore(
             .putLong(KEY_POSITION_MS, snapshot.positionMs)
             .putInt(KEY_REPEAT_MODE, snapshot.repeatMode)
             .putBoolean(KEY_SHUFFLE_ENABLED, snapshot.shuffleEnabled)
+            .putFloat(KEY_PLAYBACK_SPEED, snapshot.playbackSpeed)
             .commit()
-    }
-
-    /**
-     * Best-effort non-blocking variant for lifecycle callbacks that execute on the main thread.
-     * Regular event and periodic persistence use [savePosition] on Dispatchers.IO.
-     */
-    fun savePositionAsync(snapshot: PlaybackPositionSnapshot) {
-        if (!preferences.contains(KEY_QUEUE)) return
-
-        preferences.edit()
-            .putInt(KEY_CURRENT_INDEX, snapshot.currentIndex)
-            .putLong(KEY_POSITION_MS, snapshot.positionMs)
-            .putInt(KEY_REPEAT_MODE, snapshot.repeatMode)
-            .putBoolean(KEY_SHUFFLE_ENABLED, snapshot.shuffleEnabled)
-            .apply()
     }
 
     fun restore(): RestoredPlaybackState? {
@@ -129,10 +121,7 @@ class PlaybackStateStore(
                                 putString(MEDIA_EXTRA_CONTENT_URI, contentUri)
                                 folderPath?.let { putString(MEDIA_EXTRA_FOLDER_PATH, it) }
                             }
-                        val artworkUri =
-                            item.optString(KEY_ARTWORK_URI)
-                                .takeIf(String::isNotBlank)
-                                ?.let(Uri::parse)
+                        val artworkUri = durableArtworkUri(contentUri, item.optString(KEY_ARTWORK_URI))
                         val metadata =
                             MediaMetadata.Builder()
                                 .setTitle(item.optString(KEY_TITLE))
@@ -147,7 +136,8 @@ class PlaybackStateStore(
                                 .setMediaId(item.optString(KEY_MEDIA_ID))
                                 .setUri(Uri.parse(contentUri))
                                 .setMediaMetadata(metadata)
-                                .build(),
+                                .build()
+                                .withFreshSourcePlaybackKey(),
                         )
                     }
                 }
@@ -179,10 +169,21 @@ class PlaybackStateStore(
             positionMs = preferences.getLong(KEY_POSITION_MS, 0L).coerceAtLeast(0L),
             repeatMode = repeatMode,
             shuffleEnabled = preferences.getBoolean(KEY_SHUFFLE_ENABLED, false),
+            playbackSpeed = preferences.getFloat(KEY_PLAYBACK_SPEED, 1f)
+                .takeIf { it.isFinite() && it in 0.5f..2f } ?: 1f,
         )
     }
 
     fun clear(): Boolean = preferences.edit().clear().commit()
+
+    private fun durableArtworkUri(contentUri: String, artworkUri: String?): Uri? {
+        val artwork = artworkUri?.takeIf(String::isNotBlank)?.let(Uri::parse) ?: return null
+        if (!contentUri.startsWith("${SourceLocator.SCHEME}:", ignoreCase = true)) return artwork
+        return when (artwork.scheme) {
+            ContentResolver.SCHEME_CONTENT, ContentResolver.SCHEME_FILE, ContentResolver.SCHEME_ANDROID_RESOURCE -> artwork
+            else -> null
+        }
+    }
 
     private companion object {
         const val PREFERENCES_NAME = "playback_restore_state"
@@ -191,6 +192,7 @@ class PlaybackStateStore(
         const val KEY_POSITION_MS = "position_ms"
         const val KEY_REPEAT_MODE = "repeat_mode"
         const val KEY_SHUFFLE_ENABLED = "shuffle_enabled"
+        const val KEY_PLAYBACK_SPEED = "playback_speed"
 
         const val KEY_MEDIA_ID = "media_id"
         const val KEY_CONTENT_URI = "content_uri"
@@ -202,7 +204,32 @@ class PlaybackStateStore(
     }
 }
 
-fun Player.captureQueueSnapshot(): PlaybackQueueSnapshot {
+internal class PersistedQueuePositions(
+    private val timeline: Timeline,
+    private val indices: IntArray,
+) {
+    fun capture(player: Player): PlaybackPositionSnapshot? {
+        if (player.currentTimeline !== timeline) return null
+        val index = indices.getOrNull(player.currentMediaItemIndex) ?: return null
+        if (index < 0) return null
+        return PlaybackPositionSnapshot(
+            currentIndex = index,
+            positionMs = player.currentPosition.coerceAtLeast(0L),
+            repeatMode = player.repeatMode,
+            shuffleEnabled = player.shuffleModeEnabled,
+            playbackSpeed = player.playbackParameters.speed,
+        )
+    }
+}
+
+internal class CapturedPlaybackQueue(
+    val snapshot: PlaybackQueueSnapshot,
+    val positions: PersistedQueuePositions,
+)
+
+internal fun Player.captureQueueSnapshot(): CapturedPlaybackQueue {
+    val indices = IntArray(mediaItemCount) { -1 }
+    val positions = PersistedQueuePositions(currentTimeline, indices)
     val items =
         buildList {
             for (index in 0 until mediaItemCount) {
@@ -214,6 +241,7 @@ fun Player.captureQueueSnapshot(): PlaybackQueueSnapshot {
                         ?.takeIf(String::isNotBlank)
                         ?: continue
 
+                indices[index] = size
                 add(
                     PersistedQueueItem(
                         mediaId = item.mediaId,
@@ -227,25 +255,14 @@ fun Player.captureQueueSnapshot(): PlaybackQueueSnapshot {
                 )
             }
         }
-    val currentMediaId = currentMediaItem?.mediaId
-    val persistedIndex =
-        items.indexOfFirst { it.mediaId == currentMediaId }
-            .takeIf { it != C.INDEX_UNSET }
-            ?: 0
-
-    return PlaybackQueueSnapshot(
+    val position = positions.capture(this)
+    val snapshot = PlaybackQueueSnapshot(
         items = items,
-        currentIndex = persistedIndex.coerceAtLeast(0),
-        positionMs = currentPosition.coerceAtLeast(0L),
+        currentIndex = position?.currentIndex ?: 0,
+        positionMs = position?.positionMs ?: 0L,
         repeatMode = repeatMode,
         shuffleEnabled = shuffleModeEnabled,
+        playbackSpeed = playbackParameters.speed,
     )
+    return CapturedPlaybackQueue(snapshot, positions)
 }
-
-fun Player.capturePositionSnapshot(): PlaybackPositionSnapshot =
-    PlaybackPositionSnapshot(
-        currentIndex = currentMediaItemIndex.coerceAtLeast(0),
-        positionMs = currentPosition.coerceAtLeast(0L),
-        repeatMode = repeatMode,
-        shuffleEnabled = shuffleModeEnabled,
-    )

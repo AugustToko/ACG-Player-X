@@ -1,8 +1,8 @@
 # ACG Player X
 
-ACG Player X 2.0 是面向现代 Android 的本地音乐播放器重写版。活动应用已经迁移到 **Jetpack Compose + Material 3 + AndroidX Media3**；旧 Java/XML/Fragment 源码仅保留作迁移参考，不参与默认构建。
+ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器重写版。活动应用已经迁移到 **Jetpack Compose + Material 3 + AndroidX Media3**；旧 Java/XML/Fragment 源码仅保留作迁移参考，不参与默认构建。
 
-当前开发版本：**2.0.0-alpha22**。
+当前开发版本：**2.0.0-alpha23**。已有构建与设备验证范围见 [`docs/MODERN_SOURCES_VALIDATION.md`](docs/MODERN_SOURCES_VALIDATION.md)。后续公开歌单功能已实现源码，本次按要求只做静态审查，尚未重新运行编译或测试。
 
 ## 已实现能力
 
@@ -16,12 +16,31 @@ ACG Player X 2.0 是面向现代 Android 的本地音乐播放器重写版。活
 - 近 7 天、继续听、已听完和 20 分钟以上长音频智能列表
 - 标题、艺术家、专辑、显示文件名与目录联合搜索
 
+### 第三方音乐源（alpha23）
+
+- 独立音乐源入口：添加、编辑、启停、移除及连接测试
+- 网易云兼容 API：自建 HTTPS 地址、分页搜索、播放时解析 URL、普通 LRC、试听状态
+- 公开网易云歌单：数字 ID / 完整分享链接导入，固定顺序分页，保留不可用位置与重复曲目
+- 完整歌单资料保存到本机、离线翻页查看、整单顺序播放及一次批量追加；来源身份按 UUID 隔离
+- JSON 音乐目录：HTTPS 音频与封面、稳定曲目 ID、可选内联歌词、目录筛选
+- 搜索去抖、取消与迟到响应隔离；网络响应、目录数量和缓存均有上限
+- 播放已加载结果、下一首播放、追加到队列，与本地歌曲共享 Media3 服务
+- 搜索结果和正在播放页均可点星标收藏。返回「音乐源 → 在线收藏」即可继续播放，来源停用或移除后仍可整理收藏
+- 队列保存来源身份，恢复和重新打开音频时解析地址，不持久化网易云临时音频 URL
+- 当前采用匿名接口，不内置公共代理；账号登录、云端歌单同步尚未接入
+
+配置方法、JSON 示例、网易云参考项目与来源许可见 [`docs/THIRD_PARTY_SOURCES.md`](docs/THIRD_PARTY_SOURCES.md)。
+
+公开歌单实现、容量限制、取消与提交边界见 [`docs/NETEASE_PLAYLISTS_ALPHA23.md`](docs/NETEASE_PLAYLISTS_ALPHA23.md)。保存的是曲目资料，播放仍需联网且遵循实际权限；本次没有新增已通过运行验证的声明。
+
 ### 播放核心
 
 - Media3 ExoPlayer + MediaSessionService 后台播放
 - 系统媒体控件、锁屏、耳机、蓝牙、音频焦点和耳机拔出处理
 - 播放、暂停、Seek、上一首、下一首、随机与循环
 - 可视化队列：跳转、上下调整、移除与确认清空
+- 0.75× / 1× / 1.25× / 1.5× / 2× 倍速及持久化恢复
+- 缓冲提示、错误原因与重试；队列结束后重新播放；试听标识
 - 持久化队列、当前项、位置、随机和循环状态
 - 服务重建后恢复播放上下文并保持暂停
 - 真实专辑封面、音频内嵌图片回退、尺寸采样和受限 LRU 缓存
@@ -70,6 +89,10 @@ ACG Player X 2.0 是面向现代 Android 的本地音乐播放器重写版。活
 ### Compose 体验
 
 - Material 3 动态配色、亮色、深色与跟随系统
+- 首页概览、播放全部、继续听入口，常用分类与更多智能列表
+- 矢量播放控件、当前曲目高亮、带进度和状态的迷你播放器
+- 本地筛选、统计汇总与专辑/歌手/目录分组转到后台执行
+- HTTPS 封面：受限并发、尺寸采样、缓存与取消；不会把在线音频作为图片下载
 - 手机 Bottom Navigation 与宽屏 Navigation Rail
 - 权限、加载、错误、空内容、Provider warning 和导入结果状态
 - Android 13+ 播放通知权限引导
@@ -81,7 +104,7 @@ ACG Player X 2.0 是面向现代 Android 的本地音乐播放器重写版。活
 - Baseline Profile 与 Startup Profile 生成并合入应用
 - 无编译和 Baseline Profile 两种冷启动 Macrobenchmark
 - 设置页 FrameTiming 与 10,000 首混合资料库滚动 FrameTiming
-- API 35 AOSP ATD 托管设备执行 Compose、MediaSession、Glance、文件往返、隐私清理和进程恢复测试
+- API 35 AOSP ATD 托管设备执行 Compose、MediaSession、Glance、文件往返和隐私清理测试。强停恢复与宏基准使用 API 35 标准 Google APIs 镜像
 - Samsung SM-G970U / Android 12 / API 31 实机覆盖完整应用仪器化、强停恢复、10,000 首滚动与系统 MediaSession
 - 性能、托管设备与 Profile 报告作为 GitHub Actions artifact 保留
 
@@ -113,6 +136,7 @@ modern-app/                       活动 Compose 应用
   src/main/kotlin/.../data/       MediaStore、SAF、统计、歌单、M3U 与性能夹具
   src/main/kotlin/.../lyrics/     LRC 解析、存储与歌词状态
   src/main/kotlin/.../playback/   Media3、队列、恢复和播放进度采样
+  src/main/kotlin/.../sources/    来源配置、网易云兼容 API、JSON 目录与有界 HTTPS
   src/main/kotlin/.../widget/     Glance 小组件与 MediaSession 动作
   src/main/kotlin/.../ui/         Compose 页面、统计和编辑器
   src/test/                       JVM 单元测试
@@ -160,8 +184,9 @@ API 35 应用仪器化测试：
 - M3U/M3U8、歌词和统计导出：系统文件选择器
 - Android 13+ 播放通知：`POST_NOTIFICATIONS`
 - 后台播放：`FOREGROUND_SERVICE_MEDIA_PLAYBACK`
+- 用户配置的在线源、音频与封面：`INTERNET`
 
-应用不申请共享存储写权限，不启用明文网络，也不使用 legacy external storage。收藏、历史、统计、歌词、歌单和小组件快照均保存在设备本地。
+应用不申请共享存储写权限，不启用明文网络，也不使用 legacy external storage。收藏、历史、统计、歌词、歌单、音乐源配置和小组件快照均保存在设备本地。使用在线源时，搜索、歌词和播放请求会发送给用户配置的服务及其返回的 HTTPS 媒体服务器。
 
 ## 当前剩余重点
 
