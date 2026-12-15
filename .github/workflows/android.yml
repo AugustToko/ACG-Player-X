@@ -138,11 +138,15 @@ jobs:
           -Pandroid.testInstrumentationRunnerArguments.androidx.benchmark.enabledRules=BaselineProfile
           -Pandroid.testInstrumentationRunnerArguments.class=top.geek_studio.chenlongcould.musicplayer.benchmark.BaselineProfileGenerator
       - name: Run process recovery and macrobenchmark smoke suite
+        id: macrobenchmarks
         run: >-
           ./gradlew --no-daemon --info
           --max-workers=2 --no-parallel -Pkotlin.compiler.execution.strategy=in-process
           :benchmark:pixel2Api35BenchmarkBenchmarkAndroidTest
           -Pandroid.testInstrumentationRunnerArguments.notClass=top.geek_studio.chenlongcould.musicplayer.benchmark.BaselineProfileGenerator
+      - name: Verify generated app rules in merged profiles and packaged dexopt assets
+        if: ${{ !cancelled() && steps.macrobenchmarks.outcome != 'skipped' }}
+        run: python3 tools/verify_profile_consumption.py
       - name: Verify recovery tests and benchmark measurements
         run: >-
           python3 tools/verify_benchmark_results.py
@@ -155,6 +159,7 @@ jobs:
           name: performance-results-${{ github.run_id }}
           path: |
             build/source-identity.json
+            build/profile-consumption.json
             modern-app/src/main/generated/baselineProfiles/
             benchmark/build/outputs/managed_device_android_test_additional_output/
             benchmark/build/outputs/androidTest-results/managedDevice/

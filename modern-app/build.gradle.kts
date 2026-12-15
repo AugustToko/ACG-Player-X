@@ -39,6 +39,9 @@ android {
         }
     }
 
+    // AndroidX wires release and benchmarkRelease automatically. CI targets our custom benchmark build.
+    sourceSets.getByName("benchmark").baselineProfiles.directories.add("src/main/generated/baselineProfiles")
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
