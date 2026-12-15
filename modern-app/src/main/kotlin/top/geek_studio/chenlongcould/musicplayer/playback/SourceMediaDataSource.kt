@@ -25,15 +25,6 @@ internal class SourceResolutionException(
     val failure: SourceException,
 ) : IOException(failure.message, failure)
 
-internal data class SourceResolutionStatus(
-    val playbackKey: String,
-    val mediaId: String,
-    val requestId: Long,
-    val resolved: Boolean,
-    val preview: Boolean = false,
-    val error: String? = null,
-)
-
 @androidx.annotation.OptIn(UnstableApi::class)
 internal fun sourceMediaDataSourceFactory(
     context: Context,

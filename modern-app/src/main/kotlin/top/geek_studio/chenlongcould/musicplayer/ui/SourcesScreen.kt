@@ -57,6 +57,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel as composeViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import top.geek_studio.chenlongcould.musicplayer.playback.PreparedSourcePlaylistQueue
 import top.geek_studio.chenlongcould.musicplayer.sources.MusicSource
@@ -76,7 +77,7 @@ fun SourcesScreen(
     state: SourcesUiState,
     viewModel: SourcesViewModel,
     onPlay: (SourceTrack, List<SourceTrack>) -> Unit,
-    onEnqueue: (SourceTrack, Boolean) -> Unit,
+    onEnqueue: (SourceTrack, Boolean) -> Boolean,
     modifier: Modifier = Modifier,
     onPlayPlaylist: ((PreparedSourcePlaylistQueue) -> Unit)? = null,
     onEnqueuePlaylist: ((PreparedSourcePlaylistQueue) -> Unit)? = null,
@@ -92,13 +93,16 @@ fun SourcesScreen(
     val focus = LocalFocusManager.current
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    var enqueueNotice by remember { mutableStateOf<Job?>(null) }
     val readyToPlay = !state.isReadingSources && state.configurationError == null
     val enqueue: (SourceTrack, Boolean) -> Unit = { track, next ->
-        onEnqueue(track, next)
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(if (next) "已设为下一首播放" else "已加入播放队列")
-        }
+        enqueueNotice?.cancel()
+        snackbar.currentSnackbarData?.dismiss()
+        enqueueNotice = if (onEnqueue(track, next)) {
+            scope.launch {
+                snackbar.showSnackbar(if (next) "已提交下一首播放请求" else "已提交加入队列请求")
+            }
+        } else null
     }
 
     Column(modifier.fillMaxSize()) {

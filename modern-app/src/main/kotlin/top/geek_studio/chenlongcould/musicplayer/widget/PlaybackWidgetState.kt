@@ -79,7 +79,8 @@ internal fun Player.toPlaybackWidgetState(): PlaybackWidgetState {
         mediaId = mediaId,
         title = normalizeWidgetText(mediaMetadata.title, "未知曲目"),
         artist = normalizeWidgetText(mediaMetadata.artist, "未知艺术家"),
-        isPlaying = isPlaying,
+        // Match togglePlayback: a buffering track can be paused even before audio is audible.
+        isPlaying = playWhenReady && playbackState != Player.STATE_ENDED && playerError == null,
         hasPrevious = hasPreviousMediaItem(),
         hasNext = hasNextMediaItem(),
     )

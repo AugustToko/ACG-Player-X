@@ -2,17 +2,14 @@ package top.geek_studio.chenlongcould.musicplayer.lyrics
 
 import android.content.Context
 import android.net.Uri
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.InputStream
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
-import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.LinkedHashMap
 import kotlin.text.Charsets
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceRepository
@@ -49,16 +46,17 @@ class LyricsRepository(
         }
 
     suspend fun load(mediaId: String): ParsedLyrics? = withContext(Dispatchers.IO) {
-        loadImported(mediaId)
+        LrcFiles.load(lyricsFile(mediaId))
     }
 
     suspend fun resolve(
         mediaId: String,
         mediaUri: Uri?,
     ): ResolvedLyrics? = withContext(Dispatchers.IO) {
-        loadImported(mediaId)?.let { imported ->
+        LrcFiles.load(lyricsFile(mediaId))?.let { imported ->
             return@withContext ResolvedLyrics(imported, LyricsSource.IMPORTED)
         }
+        currentCoroutineContext().ensureActive()
         if (mediaUri == null) return@withContext null
         if (mediaUri.scheme == SourceLocator.SCHEME) {
             val locator = SourceLocator.parse(mediaUri.toString()) ?: return@withContext null
@@ -71,17 +69,12 @@ class LyricsRepository(
 
         val cacheKey = EmbeddedCacheKey(mediaId = mediaId, mediaUri = mediaUri.toString())
         val cached = synchronized(embeddedLyricsCache) { embeddedLyricsCache[cacheKey] }
-        val embedded =
-            cached ?:
-                runCatching {
-                    appContext.contentResolver
-                        .openInputStream(mediaUri)
-                        ?.use(EmbeddedLyricsExtractor::extract)
-                }.getOrNull()?.also { extracted ->
-                    synchronized(embeddedLyricsCache) {
-                        embeddedLyricsCache[cacheKey] = extracted
-                    }
-                } ?: return@withContext null
+        val embedded = cached ?: readEmbedded(mediaUri)?.also { extracted ->
+            currentCoroutineContext().ensureActive()
+            synchronized(embeddedLyricsCache) {
+                embeddedLyricsCache[cacheKey] = extracted
+            }
+        } ?: return@withContext null
         ResolvedLyrics(
             parsed = embedded.parsed,
             source = embedded.format.toLyricsSource(),
@@ -92,24 +85,16 @@ class LyricsRepository(
         mediaId: String,
         uri: Uri,
     ): ParsedLyrics = withContext(Dispatchers.IO) {
-        val bytes =
-            appContext.contentResolver.openInputStream(uri)?.use(::readLimited)
+        val content =
+            appContext.contentResolver.openInputStream(uri)?.use { LrcFiles.read(it) }
                 ?: throw IllegalArgumentException("无法读取所选歌词文件")
-        val content = decodeLyrics(bytes)
-        val parsed = parseLrc(content)
-        require(parsed.lines.isNotEmpty()) {
-            "未检测到可同步的 LRC 时间标签"
-        }
-
-        check(lyricsDirectory.exists() || lyricsDirectory.mkdirs()) {
-            "无法创建歌词缓存目录"
-        }
-        lyricsFile(mediaId).writeText(content, Charsets.UTF_8)
-        parsed
+        LrcFiles.replace(lyricsFile(mediaId), content)
     }
 
     suspend fun delete(mediaId: String) = withContext(Dispatchers.IO) {
-        lyricsFile(mediaId).delete()
+        val file = lyricsFile(mediaId)
+        currentCoroutineContext().ensureActive()
+        check(!file.exists() || (file.isFile && file.delete())) { "无法删除已导入的歌词，已保留原文件" }
         preferences.edit().remove(offsetKey(mediaId)).apply()
     }
 
@@ -130,22 +115,14 @@ class LyricsRepository(
         val mediaUri: String,
     )
 
-    private fun loadImported(mediaId: String): ParsedLyrics? {
-        val file = lyricsFile(mediaId)
-        if (!file.isFile) return null
-
-        val parsed =
-            runCatching { parseLrc(file.readText(Charsets.UTF_8)) }
-                .getOrElse {
-                    file.delete()
-                    return null
-                }
-        if (parsed.lines.isEmpty()) {
-            file.delete()
-            return null
+    private fun readEmbedded(mediaUri: Uri): EmbeddedLyrics? =
+        try {
+            appContext.contentResolver.openInputStream(mediaUri)?.use(EmbeddedLyricsExtractor::extract)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
-        return parsed
-    }
 
     private fun EmbeddedLyricsFormat.toLyricsSource(): LyricsSource =
         when (this) {
@@ -167,53 +144,9 @@ class LyricsRepository(
             .take(16)
             .joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
 
-    private fun readLimited(input: InputStream): ByteArray {
-        val output = ByteArrayOutputStream()
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        var total = 0
-
-        while (true) {
-            val count = input.read(buffer)
-            if (count < 0) break
-            total += count
-            require(total <= MAX_LYRICS_BYTES) {
-                "歌词文件不能超过 ${MAX_LYRICS_BYTES / 1024 / 1024} MB"
-            }
-            output.write(buffer, 0, count)
-        }
-
-        return output.toByteArray()
-    }
-
-    private fun decodeLyrics(bytes: ByteArray): String {
-        val contentBytes =
-            if (
-                bytes.size >= 3 &&
-                bytes[0] == 0xEF.toByte() &&
-                bytes[1] == 0xBB.toByte() &&
-                bytes[2] == 0xBF.toByte()
-            ) {
-                bytes.copyOfRange(3, bytes.size)
-            } else {
-                bytes
-            }
-
-        return try {
-            StandardCharsets.UTF_8
-                .newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(contentBytes))
-                .toString()
-        } catch (_: CharacterCodingException) {
-            String(contentBytes, charset("GB18030"))
-        }
-    }
-
     private companion object {
         const val LYRICS_DIRECTORY = "lyrics"
         const val PREFERENCES_NAME = "lyrics_preferences"
-        const val MAX_LYRICS_BYTES = 2 * 1024 * 1024
         const val MAX_USER_OFFSET_MS = 30_000L
         const val MAX_EMBEDDED_CACHE_ENTRIES = 24
     }

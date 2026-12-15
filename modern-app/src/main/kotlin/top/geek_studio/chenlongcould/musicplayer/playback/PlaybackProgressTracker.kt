@@ -9,6 +9,8 @@ internal data class PlaybackProgressSample(
     val isPlaying: Boolean,
     val elapsedRealtimeMs: Long,
     val wallClockMs: Long,
+    val occurrence: String? = null,
+    val preview: Boolean = false,
 )
 
 internal class PlaybackProgressTracker(
@@ -25,13 +27,17 @@ internal class PlaybackProgressTracker(
         }
 
         val current = session
-        if (current == null || current.mediaId != mediaId) {
+        // A provider can return a preview for one occurrence and a full stream for the next.
+        // Never carry a full duration or completion evidence across that boundary.
+        if (current == null || current.mediaId != mediaId ||
+            current.occurrence != sample.occurrence || current.preview != sample.preview
+        ) {
             val previousUpdate = current?.finish(sample.wallClockMs)
             session = Session.from(sample, mediaId)
             return previousUpdate
         }
 
-        val durationMs = sample.durationMs.takeIf { it > 0L } ?: current.durationMs
+        val durationMs = if (sample.preview) 0L else sample.durationMs.takeIf { it > 0L } ?: current.durationMs
         val positionMs = sample.positionMs.coerceAtLeast(0L)
         val restarted =
             current.lastPositionMs > positionMs + RESTART_POSITION_TOLERANCE_MS &&
@@ -100,6 +106,8 @@ internal class PlaybackProgressTracker(
 
     private data class Session(
         val mediaId: String,
+        val occurrence: String?,
+        val preview: Boolean,
         var lastPositionMs: Long,
         var durationMs: Long,
         var lastElapsedRealtimeMs: Long,
@@ -125,7 +133,9 @@ internal class PlaybackProgressTracker(
             val update =
                 PlaybackProgressUpdate(
                     mediaId = mediaId,
-                    positionMs = lastPositionMs,
+                    // A preview can contribute listening time, but cannot overwrite a full
+                    // recording's previously saved resume position.
+                    positionMs = if (preview) 0L else lastPositionMs,
                     durationMs = durationMs,
                     listenedDeltaMs = unflushedListenMs,
                     sessionListenedMs = sessionListenedMs,
@@ -150,8 +160,10 @@ internal class PlaybackProgressTracker(
             ): Session =
                 Session(
                     mediaId = mediaId,
+                    occurrence = sample.occurrence,
+                    preview = sample.preview,
                     lastPositionMs = sample.positionMs.coerceAtLeast(0L),
-                    durationMs = sample.durationMs.coerceAtLeast(0L),
+                    durationMs = if (sample.preview) 0L else sample.durationMs.coerceAtLeast(0L),
                     lastElapsedRealtimeMs = sample.elapsedRealtimeMs.coerceAtLeast(0L),
                     wasPlaying = sample.isPlaying,
                 )

@@ -16,7 +16,6 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import org.json.JSONTokener
 
 private val Context.sourcePlaylistStore by preferencesDataStore(name = "acg_source_playlists")
 
@@ -179,12 +178,9 @@ class SourcePlaylistRepository internal constructor(private val store: DataStore
             val context = currentCoroutineContext()
             context.ensureActive()
             require(raw.length <= MAX_BYTES && raw.toByteArray(Charsets.UTF_8).size <= MAX_BYTES)
-            checkSourceJsonDepth(raw)
-            val tokens = JSONTokener(raw)
-            val root = tokens.nextValue() as? JSONObject ?: error("Missing document")
+            val root = storedSourceDocument(raw)
             context.ensureActive()
-            require(tokens.nextClean() == '\u0000')
-            requireKeys(root, ROOT_KEYS)
+            root.requireStoredKeys(ROOT_KEYS)
             require(integer(root, "version") == 1L)
             val values = root.getJSONArray("playlists")
             require(values.length() <= MAX_PLAYLISTS)
@@ -193,7 +189,7 @@ class SourcePlaylistRepository internal constructor(private val store: DataStore
             return List(values.length()) { playlistIndex ->
                 context.ensureActive()
                 val item = values.getJSONObject(playlistIndex)
-                requireKeys(item, PLAYLIST_KEYS)
+                item.requireStoredKeys(PLAYLIST_KEYS)
                 val ids = item.getJSONArray("trackIds")
                 val entryValues = item.getJSONArray("entries")
                 require(ids.length() <= MAX_SOURCE_PLAYLIST_TRACKS && entryValues.length() == ids.length())
@@ -219,14 +215,14 @@ class SourcePlaylistRepository internal constructor(private val store: DataStore
                 val entries = List(entryValues.length()) { position ->
                     context.ensureActive()
                     val entry = entryValues.getJSONObject(position)
-                    requireKeys(entry, ENTRY_KEYS)
+                    entry.requireStoredKeys(ENTRY_KEYS)
                     require(integer(entry, "position") == position.toLong())
                     val trackId = string(entry, "trackId")
                     require(trackId == trackIds[position])
                     val metadata = entry.opt("track")
                     val track = if (metadata === JSONObject.NULL) null else {
                         require(metadata is JSONObject)
-                        requireKeys(metadata, TRACK_KEYS)
+                        metadata.requireStoredKeys(TRACK_KEYS)
                         SourceTrack(
                             sourceId = sourceId,
                             id = trackId,
@@ -273,10 +269,6 @@ class SourcePlaylistRepository internal constructor(private val store: DataStore
         }
 
         override fun toString(): String = text.toString()
-    }
-
-    private fun requireKeys(value: JSONObject, expected: Set<String>) {
-        require(value.length() == expected.size && expected.all(value::has))
     }
 
     private fun integer(value: JSONObject, key: String): Long {

@@ -88,7 +88,7 @@ class SourceRepository internal constructor(
         val keywords = query.trim()
         if (keywords.length > 200) throw SourceException(SourceErrorKind.CONFIGURATION, "搜索词最多 200 个字符")
         val source = findSource(sourceId)
-        when (source.type) {
+        val page = when (source.type) {
             SourceType.NETEASE -> {
                 if (keywords.isEmpty()) return@withContext SourcePage(emptyList(), false)
                 searchNetease(source, keywords, offset, limit)
@@ -99,6 +99,8 @@ class SourceRepository internal constructor(
                 SourcePage(matches.drop(offset).take(limit).map(CatalogEntry::track), offset + limit < matches.size)
             }
         }
+        ensureSourceUnchanged(source, "音乐源配置已更改，请重新搜索")
+        page
     }
 
     /** Read one public ID manifest, rather than trusting the possibly truncated `tracks` field. */
@@ -230,7 +232,7 @@ class SourceRepository internal constructor(
     suspend fun lyrics(sourceId: String, trackId: String): String? = withContext(Dispatchers.IO) {
         if (!isTrackId(trackId)) throw SourceException(SourceErrorKind.CONFIGURATION, "歌曲 ID 无效")
         val source = findSource(sourceId)
-        when (source.type) {
+        val content = when (source.type) {
             SourceType.NETEASE -> {
                 requireNeteaseId(trackId)
                 val response = neteaseRequest(source, "lyric", mapOf("id" to trackId))
@@ -238,6 +240,8 @@ class SourceRepository internal constructor(
             }
             SourceType.JSON_CATALOG -> catalog(source).entries.firstOrNull { it.track.id == trackId }?.lyrics
         }
+        ensureSourceUnchanged(source, "音乐源配置已更改，请重新读取歌词")
+        content
     }
 
     /** A real, read-only request. Disabled saved sources can be explicitly tested before enabling. */
@@ -252,9 +256,11 @@ class SourceRepository internal constructor(
     }
 
     private suspend fun ensureSourceUnchanged(source: MusicSource, message: String) {
+        currentCoroutineContext().ensureActive()
         if (sources.first().firstOrNull { it.id == source.id } != source) {
             throw SourceException(SourceErrorKind.CONFIGURATION, message)
         }
+        currentCoroutineContext().ensureActive()
     }
 
     private suspend fun findSource(id: String, allowDisabled: Boolean = false): MusicSource {
@@ -314,8 +320,7 @@ class SourceRepository internal constructor(
         val tracks = buildList {
             for (index in 0 until minOf(songs.length(), limit)) {
                 val song = songs.optJSONObject(index) ?: throw invalidTrack()
-                val id = song.opt("id")?.toString() ?: throw invalidTrack()
-                requireNeteaseId(id)
+                val id = neteaseObjectId(song) ?: throw invalidTrack()
                 if (!seen.add(id)) throw SourceException(SourceErrorKind.PROTOCOL, "音乐源返回了重复的歌曲 ID")
                 val album = song.optJSONObject("al") ?: song.optJSONObject("album")
                 val artists = song.optJSONArray("ar") ?: song.optJSONArray("artists")
@@ -354,14 +359,24 @@ class SourceRepository internal constructor(
             }
         }
         val result = decodeCatalog(source.id, getJson(requireHttpsUri(source.baseUrl, allowQuery = false)))
+        ensureSourceUnchanged(source, "音乐源配置已更改，请重新读取目录")
         catalogMutex.withLock {
-            catalogs[source.id] = CachedCatalog(source.baseUrl, System.nanoTime(), result)
+            // An older in-flight query must not displace a newer completed refresh.
+            val cached = catalogs[source.id]
+            if (cached == null || cached.baseUrl != source.baseUrl || cached.requestedAtNs - now <= 0L) {
+                catalogs[source.id] = CachedCatalog(source.baseUrl, now, System.nanoTime(), result)
+            }
             while (catalogs.size > MAX_CACHED_CATALOGS) catalogs.remove(catalogs.keys.first())
         }
         return result
     }
 
-    private data class CachedCatalog(val baseUrl: String, val createdAtNs: Long, val catalog: Catalog)
+    private data class CachedCatalog(
+        val baseUrl: String,
+        val requestedAtNs: Long,
+        val createdAtNs: Long,
+        val catalog: Catalog,
+    )
 
     private companion object {
         val SOURCES = stringPreferencesKey("sources_v1")
@@ -380,14 +395,16 @@ private data class Catalog(val entries: List<CatalogEntry>)
 private const val MAX_DURATION_MS = 30L * 24 * 60 * 60 * 1_000
 private const val MAX_LYRICS_BYTES = 128 * 1_024
 
-private fun decodeCatalog(sourceId: String, json: JSONObject): Catalog {
+private suspend fun decodeCatalog(sourceId: String, json: JSONObject): Catalog {
     if (!json.hasVersionOne()) throw SourceException(SourceErrorKind.PROTOCOL, "JSON 音乐源需要 schemaVersion: 1")
     val values = json.optJSONArray("tracks") ?: throw SourceException(SourceErrorKind.PROTOCOL, "JSON 音乐源缺少 tracks 数组")
     if (values.length() > 2_000) throw SourceException(SourceErrorKind.RESPONSE_TOO_LARGE, "JSON 音乐源最多包含 2000 首歌曲")
     val seen = HashSet<String>()
+    val context = currentCoroutineContext()
     return Catalog(
         buildList {
             for (index in 0 until values.length()) {
+                context.ensureActive()
                 val value = values.optJSONObject(index) ?: throw invalidTrack()
                 val id = value.optionalString("id") ?: throw invalidTrack()
                 if (!isTrackId(id) || !seen.add(id)) {
@@ -421,25 +438,30 @@ private fun decodeCatalog(sourceId: String, json: JSONObject): Catalog {
     )
 }
 
+private val SOURCE_ROOT_KEYS = setOf("schemaVersion", "sources")
+private val SOURCE_KEYS = setOf("id", "name", "type", "baseUrl", "enabled")
+
 private fun decodeSources(raw: String?): List<MusicSource> {
     if (raw == null) return emptyList()
     try {
         if (raw.length > 128 * 1_024) throw IllegalArgumentException("Source configuration too large")
-        val json = JSONObject(raw)
-        require(json.hasVersionOne())
+        val json = storedSourceDocument(raw)
+        json.requireStoredKeys(SOURCE_ROOT_KEYS)
+        require(json.opt("schemaVersion") == 1)
         val array = json.getJSONArray("sources")
         require(array.length() <= 32)
         val seen = HashSet<String>()
         return buildList {
             for (index in 0 until array.length()) {
                 val item = array.getJSONObject(index)
+                item.requireStoredKeys(SOURCE_KEYS)
                 val source = validateSource(
                     MusicSource(
-                        id = item.getString("id"),
-                        name = item.getString("name"),
-                        type = SourceType.valueOf(item.getString("type")),
-                        baseUrl = item.getString("baseUrl"),
-                        enabled = item.getBoolean("enabled"),
+                        id = item.opt("id") as String,
+                        name = item.opt("name") as String,
+                        type = SourceType.valueOf(item.opt("type") as String),
+                        baseUrl = item.opt("baseUrl") as String,
+                        enabled = item.opt("enabled") as Boolean,
                     ),
                 )
                 require(seen.add(source.id))
@@ -506,7 +528,7 @@ private fun boundedLyrics(value: String?): String? {
 }
 
 private fun requireNeteaseId(id: String) {
-    if (!id.matches(Regex("[1-9][0-9]{0,19}"))) throw SourceException(SourceErrorKind.PROTOCOL, "网易云歌曲 ID 无效")
+    if (!isNeteasePlaylistId(id)) throw SourceException(SourceErrorKind.PROTOCOL, "网易云歌曲 ID 无效")
 }
 
 private fun invalidTrack() = SourceException(SourceErrorKind.PROTOCOL, "音乐源的歌曲字段无效")

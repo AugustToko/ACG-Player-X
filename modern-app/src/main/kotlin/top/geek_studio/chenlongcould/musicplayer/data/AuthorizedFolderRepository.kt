@@ -11,9 +11,12 @@ import androidx.datastore.preferences.preferencesDataStore
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
 data class AuthorizedFolder(
@@ -33,6 +36,11 @@ class AuthorizedFolderRepository(
 ) {
     private val appContext = context.applicationContext
     private val resolver = appContext.contentResolver
+    private val availabilityRefresh = MutableStateFlow(0L)
+
+    fun refreshAvailability() {
+        availabilityRefresh.update { it + 1L }
+    }
 
     val folders: Flow<List<AuthorizedFolder>> =
         appContext.authorizedFoldersDataStore.data
@@ -43,7 +51,7 @@ class AuthorizedFolderRepository(
                     throw throwable
                 }
             }
-            .map { preferences ->
+            .combine(availabilityRefresh) { preferences, _ ->
                 val persistedReadUris =
                     resolver.persistedUriPermissions
                         .asSequence()
@@ -63,6 +71,7 @@ class AuthorizedFolderRepository(
                     }
                     .sortedBy { it.displayName.lowercase() }
             }
+            .distinctUntilChanged()
             .flowOn(Dispatchers.IO)
 
     suspend fun addFolder(uri: Uri): AuthorizedFolder = withContext(Dispatchers.IO) {
@@ -91,6 +100,8 @@ class AuthorizedFolderRepository(
                     .orEmpty()
                     .plus(uri.toString())
         }
+        // Reauthorizing a registered tree does not change DataStore's set, but does change access.
+        refreshAvailability()
 
         AuthorizedFolder(
             uriString = uri.toString(),

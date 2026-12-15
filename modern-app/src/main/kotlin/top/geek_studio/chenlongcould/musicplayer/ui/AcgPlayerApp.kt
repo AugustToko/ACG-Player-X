@@ -21,10 +21,14 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -32,10 +36,14 @@ import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import top.geek_studio.chenlongcould.musicplayer.data.UserPlaylist
@@ -68,7 +76,7 @@ fun AcgPlayerApp(
     val context = LocalContext.current
     val playlistViewModel: PlaylistViewModel = viewModel()
     val playlistState by playlistViewModel.uiState.collectAsStateWithLifecycle()
-    val latestLibrarySongs by rememberUpdatedState(state.songs)
+    val latestLibrarySongs by rememberUpdatedState(state.librarySongs)
     val audioPermission =
         remember {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -78,42 +86,56 @@ fun AcgPlayerApp(
             }
         }
 
-    var localPermissionGranted by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, audioPermission) ==
-                PackageManager.PERMISSION_GRANTED,
-        )
-    }
-    var notificationPermissionGranted by remember {
-        mutableStateOf(
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.POST_NOTIFICATIONS,
-                ) == PackageManager.PERMISSION_GRANTED,
-        )
-    }
     var playlistsVisible by rememberSaveable { mutableStateOf(false) }
     var pendingExportPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
+    var handledExternalAudioLaunch by rememberSaveable { mutableLongStateOf(0L) }
+    val actionSnackbar = remember { SnackbarHostState() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(state.externalAudioLaunch) {
+        if (state.externalAudioLaunch != handledExternalAudioLaunch) {
+            handledExternalAudioLaunch = state.externalAudioLaunch
+            playlistsVisible = false
+        }
+    }
+    LaunchedEffect(state.actionError) {
+        state.actionError?.let { message ->
+            actionSnackbar.showSnackbar(message, actionLabel = "关闭")
+            viewModel.clearActionError(message)
+        }
+    }
+    DisposableEffect(lifecycleOwner, audioPermission, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val granted = ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+                viewModel.onAudioPermissionChanged(granted)
+                viewModel.refreshAuthorizedFolderAccess()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    BackHandler(enabled = !playlistsVisible && state.destination != AppDestination.LIBRARY) {
+        viewModel.navigateTo(AppDestination.LIBRARY)
+    }
+    BackHandler(enabled = !playlistsVisible && state.destination == AppDestination.LIBRARY && state.activeFilter != null) {
+        viewModel.clearCollectionFilter()
+    }
 
     val audioPermissionLauncher =
         rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission(),
         ) { granted ->
-            localPermissionGranted = granted
             viewModel.onAudioPermissionChanged(granted)
         }
-    val notificationPermissionLauncher =
-        rememberLauncherForActivityResult(
-            contract = ActivityResultContracts.RequestPermission(),
-        ) { granted ->
-            notificationPermissionGranted = granted
-        }
+    var pendingLyricsMediaId by rememberSaveable { mutableStateOf<String?>(null) }
     val lyricsFileLauncher =
         rememberLauncherForActivityResult(
             contract = ActivityResultContracts.OpenDocument(),
         ) { uri ->
-            uri?.let(viewModel::importLyrics)
+            val mediaId = pendingLyricsMediaId
+            pendingLyricsMediaId = null
+            if (uri != null) viewModel.importLyrics(uri, mediaId)
         }
     val musicFolderLauncher =
         rememberLauncherForActivityResult(
@@ -144,9 +166,6 @@ fun AcgPlayerApp(
             }
         }
 
-    LaunchedEffect(audioPermission) {
-        viewModel.onAudioPermissionChanged(localPermissionGranted)
-    }
     LaunchedEffect(state.section) {
         if (playlistsVisible && state.section != LibrarySection.SONGS) {
             playlistsVisible = false
@@ -159,13 +178,13 @@ fun AcgPlayerApp(
         playlistsVisible = false
     }
 
-    val notificationPermissionRequired =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !notificationPermissionGranted
-    val onImportLyrics = {
-        lyricsFileLauncher.launch(
-            arrayOf("text/*", "application/octet-stream", "application/x-lrc"),
-        )
+    val onImportLyrics: () -> Unit = {
+        state.playback.mediaId?.let { mediaId ->
+            pendingLyricsMediaId = mediaId
+            lyricsFileLauncher.launch(
+                arrayOf("text/*", "application/octet-stream", "application/x-lrc"),
+            )
+        }
     }
     val onAddAuthorizedFolder = {
         musicFolderLauncher.launch(null)
@@ -208,11 +227,7 @@ fun AcgPlayerApp(
                 viewModel = viewModel,
                 playlistState = playlistState,
                 playlistViewModel = playlistViewModel,
-                notificationPermissionRequired = notificationPermissionRequired,
                 onRequestAudioPermission = { audioPermissionLauncher.launch(audioPermission) },
-                onRequestNotificationPermission = {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                },
                 onImportLyrics = onImportLyrics,
                 onAddAuthorizedFolder = onAddAuthorizedFolder,
                 onImportPlaylist = onImportPlaylist,
@@ -229,17 +244,19 @@ fun AcgPlayerApp(
                 viewModel = viewModel,
                 playlistState = playlistState,
                 playlistViewModel = playlistViewModel,
-                notificationPermissionRequired = notificationPermissionRequired,
                 onRequestAudioPermission = { audioPermissionLauncher.launch(audioPermission) },
-                onRequestNotificationPermission = {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                },
                 onImportLyrics = onImportLyrics,
                 onAddAuthorizedFolder = onAddAuthorizedFolder,
                 onImportPlaylist = onImportPlaylist,
                 onExportPlaylist = onExportPlaylist,
             )
         }
+        SnackbarHost(
+            hostState = actionSnackbar,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(
+                start = 16.dp, end = 16.dp, bottom = if (maxWidth < 840.dp) 100.dp else 16.dp,
+            ),
+        )
     }
 }
 
@@ -254,9 +271,7 @@ private fun CompactLayout(
     viewModel: MainViewModel,
     playlistState: PlaylistUiState,
     playlistViewModel: PlaylistViewModel,
-    notificationPermissionRequired: Boolean,
     onRequestAudioPermission: () -> Unit,
-    onRequestNotificationPermission: () -> Unit,
     onImportLyrics: () -> Unit,
     onAddAuthorizedFolder: () -> Unit,
     onImportPlaylist: () -> Unit,
@@ -308,9 +323,7 @@ private fun CompactLayout(
             viewModel = viewModel,
             playlistState = playlistState,
             playlistViewModel = playlistViewModel,
-            notificationPermissionRequired = notificationPermissionRequired,
             onRequestAudioPermission = onRequestAudioPermission,
-            onRequestNotificationPermission = onRequestNotificationPermission,
             onImportLyrics = onImportLyrics,
             onAddAuthorizedFolder = onAddAuthorizedFolder,
             onImportPlaylist = onImportPlaylist,
@@ -331,9 +344,7 @@ private fun ExpandedLayout(
     viewModel: MainViewModel,
     playlistState: PlaylistUiState,
     playlistViewModel: PlaylistViewModel,
-    notificationPermissionRequired: Boolean,
     onRequestAudioPermission: () -> Unit,
-    onRequestNotificationPermission: () -> Unit,
     onImportLyrics: () -> Unit,
     onAddAuthorizedFolder: () -> Unit,
     onImportPlaylist: () -> Unit,
@@ -379,9 +390,7 @@ private fun ExpandedLayout(
                     viewModel = viewModel,
                     playlistState = playlistState,
                     playlistViewModel = playlistViewModel,
-                    notificationPermissionRequired = notificationPermissionRequired,
                     onRequestAudioPermission = onRequestAudioPermission,
-                    onRequestNotificationPermission = onRequestNotificationPermission,
                     onImportLyrics = onImportLyrics,
                     onAddAuthorizedFolder = onAddAuthorizedFolder,
                     onImportPlaylist = onImportPlaylist,
@@ -414,9 +423,7 @@ private fun AppContent(
     viewModel: MainViewModel,
     playlistState: PlaylistUiState,
     playlistViewModel: PlaylistViewModel,
-    notificationPermissionRequired: Boolean,
     onRequestAudioPermission: () -> Unit,
-    onRequestNotificationPermission: () -> Unit,
     onImportLyrics: () -> Unit,
     onAddAuthorizedFolder: () -> Unit,
     onImportPlaylist: () -> Unit,
@@ -435,7 +442,7 @@ private fun AppContent(
             Box(Modifier.weight(1f)) {
                 PlaylistsScreen(
                     playlistState = playlistState,
-                    librarySongs = state.songs,
+                    librarySongs = state.librarySongs,
                     currentMediaId = state.playback.mediaId,
                     onOpenPlaylist = playlistViewModel::openPlaylist,
                     onClosePlaylist = playlistViewModel::closePlaylist,
@@ -446,7 +453,11 @@ private fun AppContent(
                     onRemoveSong = playlistViewModel::removeSong,
                     onSwapSongs = playlistViewModel::swapSongs,
                     onClearSongs = playlistViewModel::clearSongs,
-                    onRemoveUnavailableSongs = playlistViewModel::removeUnavailableSongs,
+                    cleanupBlockedReason = state.playlistCleanupBlockedReason(playlistState.activePlaylist),
+                    onRemoveUnavailableSongs = { playlistId, missingIds ->
+                        // Read the latest scan, even if its Compose update has not run yet.
+                        playlistViewModel.removeUnavailableSongs(playlistId, missingIds, viewModel.uiState.value)
+                    },
                     onPlaySong = playlistViewModel::playSong,
                     onPlayAll = playlistViewModel::playAll,
                     onClearError = playlistViewModel::clearError,
@@ -454,7 +465,7 @@ private fun AppContent(
                 )
                 PlaylistBatchEditorOverlay(
                     state = playlistState,
-                    librarySongs = state.songs,
+                    librarySongs = state.librarySongs,
                     onMoveToStart = playlistViewModel::moveSongsToStart,
                     onMoveToEnd = playlistViewModel::moveSongsToEnd,
                     onRemoveSongs = playlistViewModel::removeSongs,
@@ -464,13 +475,13 @@ private fun AppContent(
                 )
                 PlaylistDragReorderOverlay(
                     state = playlistState,
-                    librarySongs = state.songs,
+                    librarySongs = state.librarySongs,
                     onCommitOrder = playlistViewModel::reorderSongs,
                     modifier = Modifier.fillMaxSize(),
                 )
                 PlaylistImportPreviewDialog(
                     preview = playlistState.importPreview,
-                    librarySongs = state.songs,
+                    librarySongs = state.librarySongs,
                     isWorking = playlistState.isWorking,
                     errorMessage = playlistState.errorMessage,
                     onNameChange = playlistViewModel::updateImportPreviewName,
@@ -488,9 +499,7 @@ private fun AppContent(
             state = state,
             viewModel = viewModel,
             playlistCount = playlistState.playlists.size,
-            notificationPermissionRequired = notificationPermissionRequired,
             onRequestAudioPermission = onRequestAudioPermission,
-            onRequestNotificationPermission = onRequestNotificationPermission,
             onImportLyrics = onImportLyrics,
             onAddAuthorizedFolder = onAddAuthorizedFolder,
             modifier = modifier,
@@ -505,9 +514,7 @@ private fun DestinationContent(
     state: MainUiState,
     viewModel: MainViewModel,
     playlistCount: Int,
-    notificationPermissionRequired: Boolean,
     onRequestAudioPermission: () -> Unit,
-    onRequestNotificationPermission: () -> Unit,
     onImportLyrics: () -> Unit,
     onAddAuthorizedFolder: () -> Unit,
     modifier: Modifier = Modifier,
@@ -516,13 +523,12 @@ private fun DestinationContent(
         AppDestination.LIBRARY -> {
             LibraryScreen(
                 state = state,
-                notificationPermissionRequired = notificationPermissionRequired,
                 onRequestPermission = onRequestAudioPermission,
-                onRequestNotificationPermission = onRequestNotificationPermission,
                 onAddAuthorizedFolder = onAddAuthorizedFolder,
                 onRefresh = viewModel::refreshLibrary,
                 onQueryChange = viewModel::updateQuery,
                 onSectionChange = viewModel::showSection,
+                onPreferencesChange = viewModel::setLibraryPreferences,
                 onClearCollectionFilter = viewModel::clearCollectionFilter,
                 onPlaySong = viewModel::play,
                 onToggleFavorite = viewModel::toggleFavorite,
@@ -570,6 +576,10 @@ private fun DestinationContent(
                 onClearQueue = viewModel::clearQueue,
                 onRetry = viewModel::retryPlayback,
                 onPlaybackSpeedChange = viewModel::setPlaybackSpeed,
+                onSetSleepTimer = viewModel::setSleepTimer,
+                onStopAfterCurrentTrack = viewModel::stopAfterCurrentTrack,
+                onCancelSleepTimer = viewModel::cancelSleepTimer,
+                onClearSleepTimerError = viewModel::clearSleepTimerError,
                 modifier = modifier,
             )
         }
@@ -577,7 +587,6 @@ private fun DestinationContent(
         AppDestination.SETTINGS -> {
             SettingsScreen(
                 themeMode = state.themeMode,
-                notificationPermissionRequired = notificationPermissionRequired,
                 authorizedFolders = state.authorizedFolders,
                 libraryWarnings = state.libraryWarnings,
                 authorizedFolderError = state.authorizedFolderError,
@@ -588,7 +597,6 @@ private fun DestinationContent(
                 recentSongCount = state.recentMediaIds.size,
                 playlistCount = playlistCount,
                 onThemeModeChange = viewModel::setThemeMode,
-                onRequestNotificationPermission = onRequestNotificationPermission,
                 onAddAuthorizedFolder = onAddAuthorizedFolder,
                 onRemoveAuthorizedFolder = viewModel::removeAuthorizedFolder,
                 onRefreshLibrary = viewModel::refreshLibrary,

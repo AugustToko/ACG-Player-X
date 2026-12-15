@@ -37,6 +37,7 @@ jobs:
       - name: Verify Compose application, tests and benchmark APK
         run: >-
           ./gradlew --no-daemon
+          --max-workers=2 --no-parallel -Pkotlin.compiler.execution.strategy=in-process
           :app:lintDebug
           :app:testDebugUnitTest
           :app:assembleDebug
@@ -88,7 +89,10 @@ jobs:
             sudo chmod 666 /dev/kvm
           fi
       - name: Run instrumented tests
-        run: ./gradlew --no-daemon --info :app:pixel2Api35DebugAndroidTest
+        run: >-
+          ./gradlew --no-daemon --info
+          --max-workers=2 --no-parallel -Pkotlin.compiler.execution.strategy=in-process
+          :app:pixel2Api35DebugAndroidTest
       - name: Upload managed-device reports
         if: always()
         uses: actions/upload-artifact@v7
@@ -129,12 +133,14 @@ jobs:
       - name: Generate Baseline and Startup Profiles
         run: >-
           ./gradlew --no-daemon --info
+          --max-workers=2 --no-parallel -Pkotlin.compiler.execution.strategy=in-process
           :app:generateBaselineProfile
           -Pandroid.testInstrumentationRunnerArguments.androidx.benchmark.enabledRules=BaselineProfile
           -Pandroid.testInstrumentationRunnerArguments.class=top.geek_studio.chenlongcould.musicplayer.benchmark.BaselineProfileGenerator
       - name: Run process recovery and macrobenchmark smoke suite
         run: >-
           ./gradlew --no-daemon --info
+          --max-workers=2 --no-parallel -Pkotlin.compiler.execution.strategy=in-process
           :benchmark:pixel2Api35BenchmarkBenchmarkAndroidTest
           -Pandroid.testInstrumentationRunnerArguments.notClass=top.geek_studio.chenlongcould.musicplayer.benchmark.BaselineProfileGenerator
       - name: Verify recovery tests and benchmark measurements

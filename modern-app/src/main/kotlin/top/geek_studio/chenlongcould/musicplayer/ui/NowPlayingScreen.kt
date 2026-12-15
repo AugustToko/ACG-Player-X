@@ -5,6 +5,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -49,13 +51,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
-import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
 import top.geek_studio.chenlongcould.musicplayer.lyrics.LyricsUiState
 import top.geek_studio.chenlongcould.musicplayer.lyrics.activeLyricIndex
 import top.geek_studio.chenlongcould.musicplayer.lyrics.effectiveTimestampMs
 import top.geek_studio.chenlongcould.musicplayer.playback.PlaybackUiState
 import top.geek_studio.chenlongcould.musicplayer.playback.QueueItemUi
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
 import top.geek_studio.chenlongcould.musicplayer.ui.components.ArtworkImage
 import top.geek_studio.chenlongcould.musicplayer.ui.components.PlaybackControls
 import top.geek_studio.chenlongcould.musicplayer.ui.components.formatDuration
@@ -89,6 +91,10 @@ fun NowPlayingScreen(
     onClearQueue: () -> Unit,
     onRetry: () -> Unit = {},
     onPlaybackSpeedChange: (Float) -> Unit = {},
+    onSetSleepTimer: (Int) -> Unit = {},
+    onStopAfterCurrentTrack: () -> Unit = {},
+    onCancelSleepTimer: () -> Unit = {},
+    onClearSleepTimerError: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedPane by rememberSaveable { mutableStateOf(PlayerPane.COVER) }
@@ -170,6 +176,10 @@ fun NowPlayingScreen(
                     onShuffle = onShuffle,
                     onRepeat = onRepeat,
                     onPlaybackSpeedChange = onPlaybackSpeedChange,
+                    onSetSleepTimer = onSetSleepTimer,
+                    onStopAfterCurrentTrack = onStopAfterCurrentTrack,
+                    onCancelSleepTimer = onCancelSleepTimer,
+                    onClearSleepTimerError = onClearSleepTimerError,
                 )
             }
 
@@ -260,6 +270,7 @@ private fun PlayerPaneSelector(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CoverPane(
     playback: PlaybackUiState,
@@ -270,6 +281,10 @@ private fun CoverPane(
     onShuffle: () -> Unit,
     onRepeat: () -> Unit,
     onPlaybackSpeedChange: (Float) -> Unit,
+    onSetSleepTimer: (Int) -> Unit,
+    onStopAfterCurrentTrack: () -> Unit,
+    onCancelSleepTimer: () -> Unit,
+    onClearSleepTimerError: () -> Unit,
 ) {
     Column(
         modifier =
@@ -343,6 +358,20 @@ private fun CoverPane(
                 FilterChip(selected = playback.playbackSpeed == speed, onClick = { onPlaybackSpeedChange(speed) },
                     label = { Text(if (speed == 1f) "标准速度" else "${speed}×") })
             }
+        }
+
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SleepTimerControls(
+                playback = playback,
+                onSetSleepTimer = onSetSleepTimer,
+                onStopAfterCurrentTrack = onStopAfterCurrentTrack,
+                onCancelSleepTimer = onCancelSleepTimer,
+                onClearSleepTimerError = onClearSleepTimerError,
+            )
+            SystemAudioEffectsButton(playback.audioSessionId)
         }
 
         Spacer(Modifier.height(30.dp))

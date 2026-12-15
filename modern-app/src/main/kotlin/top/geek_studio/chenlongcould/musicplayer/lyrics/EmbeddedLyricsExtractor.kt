@@ -6,6 +6,7 @@ import java.io.InputStream
 import java.io.PushbackInputStream
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CancellationException
 
 internal enum class EmbeddedLyricsFormat {
     ID3_USLT,
@@ -36,6 +37,8 @@ internal object EmbeddedLyricsExtractor {
     fun extract(input: InputStream): EmbeddedLyrics? =
         try {
             extractSafely(input)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }
@@ -66,7 +69,9 @@ internal object EmbeddedLyricsExtractor {
 
         var body = input.readExactly(declaredSize) ?: return null
         val tagUnsynchronized = flags and ID3_FLAG_UNSYNCHRONIZATION != 0
-        if (tagUnsynchronized) body = removeUnsynchronization(body)
+        // In v2.4 the frame size includes inserted bytes (ID3v2.4 structure §4). Removing them
+        // from the entire tag first would shift every later frame, including lyrics after artwork.
+        if (tagUnsynchronized && majorVersion < 4) body = removeUnsynchronization(body)
 
         var offset = id3FramesOffset(body, majorVersion, flags)
         var best: RankedLyrics? = null
@@ -86,13 +91,17 @@ internal object EmbeddedLyricsExtractor {
                 } ?: break
             if (frameSize <= 0 || frameSize > body.size - offset - headerSize) break
 
+            if (frameId !in LYRIC_FRAME_IDS) {
+                offset += headerSize + frameSize
+                continue
+            }
             val secondFlag = if (majorVersion == 2) 0 else body[offset + 9].toInt() and 0xff
             val rawPayload = body.copyOfRange(offset + headerSize, offset + headerSize + frameSize)
             prepareFramePayload(
                 payload = rawPayload,
                 majorVersion = majorVersion,
                 secondFlag = secondFlag,
-                tagAlreadyUnsynchronized = tagUnsynchronized,
+                tagUnsynchronized = tagUnsynchronized,
             )?.let { payload ->
                 parseId3LyricsFrame(frameId, payload)?.let { candidate ->
                     val previous = best
@@ -123,7 +132,7 @@ internal object EmbeddedLyricsExtractor {
         payload: ByteArray,
         majorVersion: Int,
         secondFlag: Int,
-        tagAlreadyUnsynchronized: Boolean,
+        tagUnsynchronized: Boolean,
     ): ByteArray? {
         if (majorVersion == 2) return payload
 
@@ -134,7 +143,7 @@ internal object EmbeddedLyricsExtractor {
 
         if (secondFlag and (ID3_V24_COMPRESSION or ID3_V24_ENCRYPTION) != 0) return null
         var result =
-            if (!tagAlreadyUnsynchronized && secondFlag and ID3_V24_UNSYNCHRONIZATION != 0) {
+            if (tagUnsynchronized || secondFlag and ID3_V24_UNSYNCHRONIZATION != 0) {
                 removeUnsynchronization(payload)
             } else {
                 payload
@@ -190,18 +199,7 @@ internal object EmbeddedLyricsExtractor {
         if (timestampFormat != SYLT_TIMESTAMP_MILLISECONDS) return null
         val description = decoder.readTerminated(payload, 6) ?: return null
 
-        val fragments = mutableListOf<TimedText>()
-        var offset = description.nextOffset
-        while (offset < payload.size) {
-            val text = decoder.readTerminated(payload, offset) ?: break
-            offset = text.nextOffset
-            if (payload.size - offset < 4) break
-            val timestamp = unsigned32Long(payload, offset)
-            offset += 4
-            val normalized = text.text.replace('\r', '\n')
-            if (normalized.isNotEmpty()) fragments += TimedText(timestamp, normalized)
-        }
-        val lines = syltFragmentsToLines(fragments)
+        val lines = syltLines(payload, decoder, description.nextOffset)
         if (lines.isEmpty()) return null
         val parsed = ParsedLyrics(lines = lines)
         val contentBonus = if (contentType == SYLT_CONTENT_LYRICS) 30 else 0
@@ -211,10 +209,11 @@ internal object EmbeddedLyricsExtractor {
         )
     }
 
-    private fun syltFragmentsToLines(fragments: List<TimedText>): List<LyricLine> {
-        if (fragments.isEmpty()) return emptyList()
+    private fun syltLines(payload: ByteArray, decoder: EncodedTextDecoder, start: Int): List<LyricLine> {
         val lines = mutableListOf<LyricLine>()
         var lineTimestamp = -1L
+        var previousTimestamp = -1L
+        var totalChars = 0
         val current = StringBuilder()
 
         fun flush() {
@@ -226,21 +225,33 @@ internal object EmbeddedLyricsExtractor {
             lineTimestamp = -1L
         }
 
-        fragments.forEachIndexed { index, fragment ->
-            if (lineTimestamp < 0L) lineTimestamp = fragment.timestampMs
-            val parts = fragment.text.split('\n')
-            parts.forEachIndexed { partIndex, part ->
-                current.append(part)
-                if (partIndex < parts.lastIndex) flush()
+        // Consume fragments in order instead of retaining one object per syllable. A line break
+        // may precede the next verse in the same fragment, including the very last fragment.
+        var offset = start
+        while (offset < payload.size) {
+            val text = decoder.readTerminated(payload, offset) ?: break
+            offset = text.nextOffset
+            if (payload.size - offset < 4) break
+            val timestamp = unsigned32Long(payload, offset)
+            offset += 4
+            if (text.text.isEmpty()) continue
+            totalChars += text.text.length
+            if (totalChars > MAX_LYRICS_TEXT_CHARS) return emptyList()
+            if (previousTimestamp >= 0 && timestamp - previousTimestamp >= SYLT_LINE_GAP_MS) flush()
+            previousTimestamp = timestamp
+            for (character in text.text) {
+                if (character == '\n' || character == '\r') {
+                    flush()
+                } else {
+                    if (lineTimestamp < 0L) lineTimestamp = timestamp
+                    current.append(character)
+                }
             }
-
-            val nextTimestamp = fragments.getOrNull(index + 1)?.timestampMs
-            val largeGap = nextTimestamp != null && nextTimestamp - fragment.timestampMs >= SYLT_LINE_GAP_MS
             val punctuationBoundary =
                 current.length >= SYLT_MIN_PUNCTUATION_LINE_LENGTH &&
                     current.lastOrNull() in SYLT_LINE_ENDINGS
             val lengthBoundary = current.length >= SYLT_MAX_LINE_LENGTH
-            if (largeGap || punctuationBoundary || lengthBoundary) flush()
+            if (punctuationBoundary || lengthBoundary) flush()
         }
         flush()
 
@@ -328,11 +339,6 @@ internal object EmbeddedLyricsExtractor {
     private data class RankedLyrics(
         val lyrics: EmbeddedLyrics,
         val score: Int,
-    )
-
-    private data class TimedText(
-        val timestampMs: Long,
-        val text: String,
     )
 
     private class EncodedTextDecoder private constructor(
@@ -446,7 +452,7 @@ internal object EmbeddedLyricsExtractor {
         var total = 0
         while (total < destination.size) {
             val count = read(destination, total, destination.size - total)
-            if (count < 0) break
+            if (count <= 0) break
             total += count
         }
         return total
@@ -458,7 +464,7 @@ internal object EmbeddedLyricsExtractor {
         var offset = 0
         while (offset < count) {
             val read = read(result, offset, count - offset)
-            if (read < 0) return null
+            if (read <= 0) return null
             offset += read
         }
         return result
@@ -588,6 +594,7 @@ internal object EmbeddedLyricsExtractor {
     private const val BASE_SCORE_TEXT = 300
     private const val BASE_SCORE_COMMENT = 250
     private const val SCORE_LINE_CAP = 100
+    private val LYRIC_FRAME_IDS = setOf("USLT", "ULT", "SYLT", "SLT", "TXXX", "TXX", "COMM", "COM")
     private val LYRICS_FIELD_NAMES =
         setOf("LYRIC", "LYRICS", "LRC", "SYNCEDLYRICS", "UNSYNCEDLYRICS")
 }

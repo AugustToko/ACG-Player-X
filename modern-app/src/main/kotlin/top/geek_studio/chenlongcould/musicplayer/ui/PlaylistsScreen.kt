@@ -66,6 +66,7 @@ fun PlaylistsScreen(
     onRemoveSong: (String, String) -> Unit,
     onSwapSongs: (String, String, String) -> Unit,
     onClearSongs: (String) -> Unit,
+    cleanupBlockedReason: String?,
     onRemoveUnavailableSongs: (String, Set<String>) -> Unit,
     onPlaySong: (Song, List<Song>) -> Unit,
     onPlayAll: (List<Song>, Boolean) -> Unit,
@@ -100,6 +101,7 @@ fun PlaylistsScreen(
             onRemoveSong = onRemoveSong,
             onSwapSongs = onSwapSongs,
             onClearSongs = onClearSongs,
+            cleanupBlockedReason = cleanupBlockedReason,
             onRemoveUnavailableSongs = onRemoveUnavailableSongs,
             onPlaySong = onPlaySong,
             onPlayAll = onPlayAll,
@@ -236,6 +238,7 @@ private fun PlaylistDetail(
     onRemoveSong: (String, String) -> Unit,
     onSwapSongs: (String, String, String) -> Unit,
     onClearSongs: (String) -> Unit,
+    cleanupBlockedReason: String?,
     onRemoveUnavailableSongs: (String, Set<String>) -> Unit,
     onPlaySong: (Song, List<Song>) -> Unit,
     onPlayAll: (List<Song>, Boolean) -> Unit,
@@ -255,11 +258,12 @@ private fun PlaylistDetail(
     val visibleSongs = remember(playlistSongs, query) {
         filterSongs(playlistSongs, query)
     }
-    val unavailableCount = remember(librarySongs, playlist) {
-        countUnavailablePlaylistSongs(librarySongs, playlist)
+    val missingIds = remember(librarySongs, playlist.mediaIds) {
+        missingPlaylistIds(playlist.mediaIds, librarySongs)
     }
-    val availableMediaIds = remember(librarySongs) {
-        librarySongs.mapTo(hashSetOf()) { it.id.toString() }
+    // A scan, permission change or different set of missing IDs invalidates a pending confirmation.
+    var showCleanupConfirmation by remember(playlist.id, missingIds, cleanupBlockedReason, isWorking) {
+        mutableStateOf(false)
     }
 
     Column(modifier.fillMaxSize()) {
@@ -304,13 +308,12 @@ private fun PlaylistDetail(
         PlaylistSummaryCard(
             playlist = playlist,
             songs = playlistSongs,
-            unavailableCount = unavailableCount,
+            unavailableCount = missingIds.size,
+            cleanupBlockedReason = cleanupBlockedReason,
             enabled = !isWorking,
             onPlayAll = { onPlayAll(playlistSongs, false) },
             onShuffle = { onPlayAll(playlistSongs, true) },
-            onRemoveUnavailable = {
-                onRemoveUnavailableSongs(playlist.id, availableMediaIds)
-            },
+            onRemoveUnavailable = { showCleanupConfirmation = true },
             onClear = { showClearConfirmation = true },
         )
 
@@ -402,6 +405,19 @@ private fun PlaylistDetail(
             onConfirm = { name ->
                 showRename = false
                 onRenamePlaylist(playlist.id, name)
+            },
+        )
+    }
+    if (showCleanupConfirmation && cleanupBlockedReason == null && !isWorking && missingIds.isNotEmpty()) {
+        ConfirmationDialog(
+            title = "清理失效项？",
+            message = "将从“${playlist.name}”移除 ${missingIds.size} 首未找到的歌曲，不会删除音乐文件。" +
+                "请先确认音乐读取权限和所有相关目录授权都已恢复，存储设备已连接。授权不完整也可能导致歌曲暂时找不到。",
+            confirmLabel = "确认移除 ${missingIds.size} 首",
+            onDismiss = { showCleanupConfirmation = false },
+            onConfirm = {
+                showCleanupConfirmation = false
+                onRemoveUnavailableSongs(playlist.id, missingIds)
             },
         )
     }
@@ -515,6 +531,7 @@ private fun PlaylistSummaryCard(
     playlist: UserPlaylist,
     songs: List<Song>,
     unavailableCount: Int,
+    cleanupBlockedReason: String?,
     enabled: Boolean,
     onPlayAll: () -> Unit,
     onShuffle: () -> Unit,
@@ -550,9 +567,16 @@ private fun PlaylistSummaryCard(
                     Text("随机播放")
                 }
             }
+            if (unavailableCount > 0 && cleanupBlockedReason != null) {
+                Text(
+                    text = cleanupBlockedReason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (unavailableCount > 0) {
-                    TextButton(onClick = onRemoveUnavailable, enabled = enabled) {
+                    TextButton(onClick = onRemoveUnavailable, enabled = enabled && cleanupBlockedReason == null) {
                         Text("清理失效项")
                     }
                 }

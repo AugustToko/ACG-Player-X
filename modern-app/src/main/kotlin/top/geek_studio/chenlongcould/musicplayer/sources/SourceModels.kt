@@ -68,7 +68,7 @@ data class SourceLocator(val sourceId: String, val trackId: String) {
                 parsed.rawQuery != null || parsed.rawFragment != null
             ) return null
             val sourceId = parsed.host ?: return null
-            if (!isSourceId(sourceId)) return null
+            if (!isSourceId(sourceId) || parsed.rawAuthority != sourceId) return null
             val path = parsed.rawPath ?: return null
             if (!path.startsWith('/') || path.length < 2 || '/' in path.substring(1)) return null
             val encoded = path.substring(1)

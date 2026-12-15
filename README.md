@@ -2,7 +2,7 @@
 
 ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器重写版。活动应用已经迁移到 **Jetpack Compose + Material 3 + AndroidX Media3**；旧 Java/XML/Fragment 源码仅保留作迁移参考，不参与默认构建。
 
-当前开发版本：**2.0.0-alpha23**。已有构建与设备验证范围见 [`docs/MODERN_SOURCES_VALIDATION.md`](docs/MODERN_SOURCES_VALIDATION.md)。后续公开歌单功能已实现源码，本次按要求只做静态审查，尚未重新运行编译或测试。
+当前开发版本：**2.0.0-alpha24**。本轮完成后台睡眠定时、系统音效入口、外部音频打开、组合筛选、状态恢复，以及歌词、音乐源和小组件的可靠性重构。当前验证结果及边界见 [`docs/ALPHA24_COMPLETION.md`](docs/ALPHA24_COMPLETION.md)；历史 alpha23 验证保留在 [`docs/MODERN_SOURCES_VALIDATION.md`](docs/MODERN_SOURCES_VALIDATION.md)。
 
 ## 已实现能力
 
@@ -15,6 +15,8 @@ ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器
 - 歌曲、专辑、艺术家、文件夹、收藏、最近播放、最近添加、最常播放和未播放
 - 近 7 天、继续听、已听完和 20 分钟以上长音频智能列表
 - 标题、艺术家、专辑、显示文件名与目录联合搜索
+- 保存排序方式与组合筛选：收藏、播放状态、时长范围、最近收听时间窗口、目录关键词
+- 歌单导入、导出与编辑始终使用完整曲库，不受当前搜索、分类或筛选结果影响
 
 ### 第三方音乐源（alpha23）
 
@@ -31,7 +33,7 @@ ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器
 
 配置方法、JSON 示例、网易云参考项目与来源许可见 [`docs/THIRD_PARTY_SOURCES.md`](docs/THIRD_PARTY_SOURCES.md)。
 
-公开歌单实现、容量限制、取消与提交边界见 [`docs/NETEASE_PLAYLISTS_ALPHA23.md`](docs/NETEASE_PLAYLISTS_ALPHA23.md)。保存的是曲目资料，播放仍需联网且遵循实际权限；本次没有新增已通过运行验证的声明。
+公开歌单实现、容量限制、取消与提交边界见 [`docs/NETEASE_PLAYLISTS_ALPHA23.md`](docs/NETEASE_PLAYLISTS_ALPHA23.md)。保存的是曲目资料，播放仍需联网且遵循实际权限；当前代码的验证范围以 alpha24 文档为准。
 
 ### 播放核心
 
@@ -44,6 +46,9 @@ ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器
 - 持久化队列、当前项、位置、随机和循环状态
 - 服务重建后恢复播放上下文并保持暂停
 - 真实专辑封面、音频内嵌图片回退、尺寸采样和受限 LRU 缓存
+- 服务端睡眠定时：15 / 30 / 60 分钟、自定义 1–1440 分钟、播完当前曲目及取消
+- 系统均衡器/音效面板入口，使用当前音频会话，设备没有面板时明确提示
+- 从文件管理器打开获得临时读取授权的 content:// 音频；临时文件不会写入恢复队列
 
 ### 完成度、统计与隐私
 
@@ -73,6 +78,7 @@ ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器
 - 逐行同步、自动滚动、点击歌词 Seek
 - 每首歌曲独立的 ±30 秒偏移校准
 - 内嵌标签只读、有界解析，并使用小型进程内 LRU 避免重复扫描
+- LRC 原子替换；取消或写入失败保留旧歌词，读取失败不删除文件
 
 ### 自定义歌单与 M3U
 
@@ -95,7 +101,8 @@ ACG Player X 2.0 是面向现代 Android 的本地与可扩展音乐源播放器
 - HTTPS 封面：受限并发、尺寸采样、缓存与取消；不会把在线音频作为图片下载
 - 手机 Bottom Navigation 与宽屏 Navigation Rail
 - 权限、加载、错误、空内容、Provider warning 和导入结果状态
-- Android 13+ 播放通知权限引导
+- 媒体播放通知使用平台豁免，不额外请求通知权限
+- 页面、搜索和分组在进程重建后恢复；返回前台时重新核对媒体权限及目录授权
 - Android 7.1+ 动态快捷入口
 
 ## 性能与质量门禁
@@ -150,7 +157,7 @@ Gradle 中活动模块仍为 `:app`，实际目录映射到 `modern-app/`。
 
 ## 构建与验证
 
-要求 JDK 17 与 Android SDK 37：
+要求 JDK 17 与 Android SDK 37（SDK Manager 包名 `platforms;android-37.0`）、Build Tools 36.0.0：
 
 ```bash
 ./gradlew --no-daemon \
@@ -182,7 +189,7 @@ API 35 应用仪器化测试：
 - Android 12L 及以下：`READ_EXTERNAL_STORAGE`
 - 用户目录：`OpenDocumentTree` + 持久只读 URI 权限
 - M3U/M3U8、歌词和统计导出：系统文件选择器
-- Android 13+ 播放通知：`POST_NOTIFICATIONS`
+- 播放期间保持 CPU / 网络唤醒：`WAKE_LOCK`（由播放器管理）
 - 后台播放：`FOREGROUND_SERVICE_MEDIA_PLAYBACK`
 - 用户配置的在线源、音频与封面：`INTERNET`
 
@@ -193,11 +200,11 @@ API 35 应用仪器化测试：
 - 真实 DocumentsProvider、SD 卡、USB、云盘和持久授权撤销矩阵
 - 低内存杀进程、系统重启、通知、锁屏、蓝牙、车机与 OEM 后台限制
 - Android 多版本实机性能门槛和 PSS / GC 监控
-- 可配置规则智能列表和统计重新导入
+- 已保存规则的多套命名配置、更多统计趋势与跨设备导入样本
 - SAF 增量索引、磁盘缓存与 Provider 变更监听
 - 同目录 LRC 自动匹配、歌词编辑、双语/逐字歌词、音频标签编辑和 Live2D 隔离适配
 - 小组件封面、进度与 Launcher/OEM 尺寸矩阵
-- 睡眠定时、均衡器、无缝播放与正式签名发布流水线
+- 更多设备的音效兼容、无缝衔接实测与正式签名发布流水线
 
 - 技术说明：[`docs/MODERNIZATION.md`](docs/MODERNIZATION.md)
 - 迁移矩阵：[`docs/MIGRATION_MATRIX.md`](docs/MIGRATION_MATRIX.md)

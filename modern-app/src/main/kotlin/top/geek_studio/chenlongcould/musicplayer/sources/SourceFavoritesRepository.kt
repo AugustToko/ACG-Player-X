@@ -15,7 +15,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import org.json.JSONTokener
 
 private val Context.sourceFavoritesStore by preferencesDataStore(name = "acg_source_favorites")
 
@@ -74,15 +73,15 @@ class SourceFavoritesRepository internal constructor(private val store: DataStor
         if (raw == null) return emptyList()
         try {
             require(fitsInStore(raw))
-            checkSourceJsonDepth(raw)
-            val tokens = JSONTokener(raw)
-            val json = tokens.nextValue() as? JSONObject ?: error("Missing document")
-            require(tokens.nextClean() == '\u0000' && json.opt("version") == 1)
+            val json = storedSourceDocument(raw)
+            json.requireStoredKeys(ROOT_KEYS)
+            require(json.opt("version") == 1)
             val items = json.getJSONArray("tracks")
             require(items.length() <= MAX_TRACKS)
             val identities = HashSet<SourceLocator>()
             return List(items.length()) { index ->
                 val item = items.getJSONObject(index)
+                item.requireStoredKeys(TRACK_KEYS)
                 val locator = requireNotNull(SourceLocator.parse(item.opt("locator") as? String ?: ""))
                 require(identities.add(locator))
                 val duration = item.opt("durationMs")
@@ -117,6 +116,8 @@ class SourceFavoritesRepository internal constructor(private val store: DataStor
 
     private companion object {
         val TRACKS = stringPreferencesKey("source_favorites")
+        val ROOT_KEYS = setOf("version", "tracks")
+        val TRACK_KEYS = setOf("locator", "title", "artist", "album", "durationMs")
         const val MAX_TRACKS = 2000
         const val MAX_BYTES = 2 * 1024 * 1024
     }
