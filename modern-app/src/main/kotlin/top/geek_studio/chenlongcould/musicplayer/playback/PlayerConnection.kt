@@ -4,12 +4,15 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -58,6 +61,10 @@ data class PlaybackUiState(
     val queue: List<QueueItemUi> = emptyList(),
     val hasNext: Boolean = false,
     val hasPrevious: Boolean = false,
+    val audioSessionId: Int? = null,
+    val sleepTimer: SleepTimer = SleepTimer.Off,
+    val sleepTimerRemainingMs: Long = 0L,
+    val sleepTimerError: String? = null,
 )
 
 class PlayerConnection(
@@ -98,6 +105,7 @@ class PlayerConnection(
     var lastCommandError: String? = null
         private set
     private var closed = false
+    private var timerRequestId = 0L
 
     private val listener =
         object : Player.Listener {
@@ -126,7 +134,7 @@ class PlayerConnection(
                     .onSuccess { mediaController ->
                         if (connectionFailure != null || !mediaController.isConnected) {
                             failConnection("播放服务连接已断开，请重新启动应用后重试")
-                            mediaController.release()
+                            MediaController.releaseFuture(controllerFuture)
                             return@onSuccess
                         }
                         controller = mediaController
@@ -145,12 +153,13 @@ class PlayerConnection(
     fun play(
         song: Song,
         queue: List<Song>,
-    ) {
-        withController(mediaItemCount = queue.size) { player ->
-            val mediaItems = queue.map(Song::toMediaItem)
-            val startIndex = queue.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
-
-            player.setMediaItems(mediaItems, startIndex, 0L)
+        startPositionMs: Long = 0L,
+    ): Boolean {
+        val snapshot = queue.toList()
+        val startIndex = snapshot.indexOfFirst { it.id == song.id }
+        if (startIndex < 0) return rejectCommand("当前列表已变化，请重新选择歌曲")
+        return withController(mediaItemCount = snapshot.size) { player ->
+            player.setMediaItems(snapshot.map(Song::toMediaItem), startIndex, startPositionMs.coerceAtLeast(0L))
             player.prepare()
             player.play()
         }
@@ -210,15 +219,70 @@ class PlayerConnection(
     }
 
     fun togglePlayPause() {
-        withController { player ->
-            if (player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.playerError == null) {
-                player.pause()
-            } else if (player.mediaItemCount > 0) {
-                if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
-                if (player.playbackState == Player.STATE_IDLE || player.playerError != null) player.prepare()
-                player.play()
-            }
+        withController { it.togglePlayback() }
+    }
+
+    /** True means submitted. The service is authoritative for both the state and the deadline. */
+    fun setSleepTimer(minutes: Int): Boolean {
+        if (minutes !in SleepTimer.allowedMinutes) {
+            timerRequestId++
+            return rejectTimer("请输入 1 至 1440 的整数分钟数")
         }
+        return sendTimerCommand(TIMER_COUNTDOWN, minutes)
+    }
+
+    fun stopAfterCurrentTrack(): Boolean = sendTimerCommand(TIMER_END_OF_TRACK)
+
+    fun cancelSleepTimer(): Boolean = sendTimerCommand(TIMER_OFF)
+
+    fun clearSleepTimerError() {
+        _state.value = _state.value.copy(sleepTimerError = null)
+    }
+
+    private fun rejectTimer(message: String): Boolean {
+        _state.value = _state.value.copy(sleepTimerError = message)
+        return false
+    }
+
+    private fun sendTimerCommand(mode: String, minutes: Int? = null): Boolean {
+        val requestId = ++timerRequestId
+        val player = controller
+        if (closed || connectionFailure != null || player == null || !isControllerReady(player)) {
+            return rejectTimer("播放服务尚未就绪，请稍后重试")
+        }
+        if (!player.isSessionCommandAvailable(sleepTimerCommand)) {
+            return rejectTimer("当前播放服务不支持睡眠定时")
+        }
+        val arguments = Bundle().apply {
+            putString(TIMER_MODE, mode)
+            minutes?.let { putInt(TIMER_MINUTES, it) }
+        }
+        clearSleepTimerError()
+        val result = try {
+            player.sendCustomCommand(sleepTimerCommand, arguments)
+        } catch (_: RuntimeException) {
+            return rejectTimer("无法发送定时请求，请稍后重试")
+        }
+        result.addListener(
+            {
+                if (requestId != timerRequestId || closed || controller !== player || connectionFailure != null) {
+                    return@addListener
+                }
+                val code = try {
+                    result.get().resultCode
+                } catch (_: Exception) {
+                    null
+                }
+                when (code) {
+                    SessionResult.RESULT_SUCCESS -> Unit
+                    SessionError.ERROR_INVALID_STATE -> rejectTimer("请先选择可播放的曲目，再设置定时")
+                    SessionError.ERROR_BAD_VALUE -> rejectTimer("请输入 1 至 1440 的整数分钟数")
+                    else -> rejectTimer("定时请求未完成，请稍后重试")
+                }
+            },
+            ContextCompat.getMainExecutor(appContext),
+        )
+        return true
     }
 
     fun seekTo(positionMs: Long) {
@@ -229,27 +293,11 @@ class PlayerConnection(
     }
 
     fun skipNext() {
-        withController { player ->
-            val needsPrepare = player.playerError != null
-            if (player.hasNextMediaItem()) {
-                player.seekToNextMediaItem()
-            } else {
-                player.seekTo(0L)
-            }
-            if (needsPrepare) player.prepare()
-        }
+        withController { it.skipForward() }
     }
 
     fun skipPrevious() {
-        withController { player ->
-            val needsPrepare = player.playerError != null
-            if (player.currentPosition > RESTART_THRESHOLD_MS || !player.hasPreviousMediaItem()) {
-                player.seekTo(0L)
-            } else {
-                player.seekToPreviousMediaItem()
-            }
-            if (needsPrepare) player.prepare()
-        }
+        withController { it.skipBackward() }
     }
 
     fun toggleShuffle() {
@@ -307,6 +355,7 @@ class PlayerConnection(
     }
 
     override fun close() {
+        if (closed) return
         closed = true
         progressJob.cancel()
         queueReadyTimeoutJob?.cancel()
@@ -314,12 +363,10 @@ class PlayerConnection(
         pendingActions.clear()
         pendingMediaItemCount = 0
 
-        controller?.run {
-            removeListener(listener)
-            release()
-        }
+        controller?.removeListener(listener)
         controller = null
-        controllerFuture.cancel(true)
+        // Covers a completed future whose main-thread success listener has not run yet.
+        MediaController.releaseFuture(controllerFuture)
     }
 
     private fun withController(mediaItemCount: Int = 0, action: (MediaController) -> Unit): Boolean {
@@ -410,6 +457,7 @@ class PlayerConnection(
         _state.value = _state.value.copy(
             isConnected = false, isPlaying = false, playWhenReady = false,
             isBuffering = false, errorMessage = message,
+            audioSessionId = null, sleepTimer = SleepTimer.Off, sleepTimerRemainingMs = 0L,
         )
         return false
     }
@@ -461,11 +509,12 @@ class PlayerConnection(
                 ?.let(Uri::parse)
                 ?: queueItems.getOrNull(currentIndex)?.mediaUri
 
-        val sourceExtras = (player as? MediaController)?.sessionExtras
-            ?.takeIf {
-                it.getString(SESSION_SOURCE_MEDIA_ID) == currentItem?.mediaId &&
-                    it.getString(SESSION_SOURCE_PLAYBACK_KEY) == currentItem?.sourcePlaybackKey()
-            }
+        val extras = (player as? MediaController)?.sessionExtras
+        val timer = extras?.currentSleepTimer() ?: SleepTimer.Off
+        val sourceExtras = extras?.takeIf {
+            it.getString(SESSION_SOURCE_MEDIA_ID) == currentItem?.mediaId &&
+                it.getString(SESSION_SOURCE_PLAYBACK_KEY) == currentItem?.sourcePlaybackKey()
+        }
 
         _state.value =
             PlaybackUiState(
@@ -496,6 +545,10 @@ class PlayerConnection(
                 queue = queueItems,
                 hasNext = player.hasNextMediaItem(),
                 hasPrevious = player.hasPreviousMediaItem(),
+                audioSessionId = player.preparedAudioSessionId(),
+                sleepTimer = timer,
+                sleepTimerRemainingMs = timer.remainingMs(SystemClock.elapsedRealtime()),
+                sleepTimerError = _state.value.sleepTimerError,
             )
     }
 
@@ -505,9 +558,11 @@ class PlayerConnection(
         val position = normalizedTime(player.currentPosition)
         val duration = normalizedTime(player.duration)
         val buffered = normalizedTime(player.bufferedPosition)
+        val remaining = current.sleepTimer.remainingMs(SystemClock.elapsedRealtime())
 
         if (
-            position != current.positionMs ||
+            remaining != current.sleepTimerRemainingMs ||
+                position != current.positionMs ||
                 duration != current.durationMs ||
                 buffered != current.bufferedPositionMs ||
                 player.isPlaying != current.isPlaying
@@ -518,6 +573,7 @@ class PlayerConnection(
                     positionMs = position,
                     durationMs = duration,
                     bufferedPositionMs = buffered,
+                    sleepTimerRemainingMs = remaining,
                 )
         }
     }
@@ -538,7 +594,6 @@ class PlayerConnection(
         }
 
     private companion object {
-        const val RESTART_THRESHOLD_MS = 3_000L
         const val MAX_PENDING_ACTIONS = 32
         const val MAX_PENDING_MEDIA_ITEMS = 20_000
         const val QUEUE_READY_TIMEOUT_MS = 30_000L

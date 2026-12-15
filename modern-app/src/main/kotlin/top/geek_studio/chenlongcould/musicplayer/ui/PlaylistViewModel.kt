@@ -336,14 +336,22 @@ class PlaylistViewModel(
 
     fun removeUnavailableSongs(
         playlistId: String,
-        availableMediaIds: Set<String>,
+        confirmedMissingIds: Set<String>,
+        library: MainUiState,
     ) {
+        val state = _uiState.value
+        if (state.isWorking || state.activePlaylistId != playlistId || confirmedMissingIds.isEmpty()) return
+        library.playlistCleanupBlockedReason(state.activePlaylist)?.let { reason ->
+            _uiState.update { it.copy(errorMessage = reason) }
+            return
+        }
         mutatePlaylistMediaIds(playlistId) { current ->
-            val updated = current.filter(availableMediaIds::contains)
-            val removedCount = current.size - updated.size
+            require(missingPlaylistIds(current, library.librarySongs) == confirmedMissingIds) {
+                "歌单或音乐库已变化，请重新确认要移除的歌曲"
+            }
             PlaylistMediaEdit(
-                mediaIds = updated,
-                undoMessage = "已清理 $removedCount 个当前不可用项目",
+                mediaIds = current.filterNot(confirmedMissingIds::contains),
+                undoMessage = "已清理 ${confirmedMissingIds.size} 个当前不可用项目",
             )
         }
     }
@@ -370,7 +378,9 @@ class PlaylistViewModel(
         song: Song,
         queue: List<Song>,
     ) {
-        playerConnection.play(song, queue.ifEmpty { listOf(song) })
+        if (!playerConnection.play(song, queue.ifEmpty { listOf(song) })) {
+            _uiState.update { it.copy(errorMessage = playerConnection.lastCommandError ?: "播放请求未被接受，请稍后重试") }
+        }
     }
 
     fun playAll(
@@ -379,7 +389,9 @@ class PlaylistViewModel(
     ) {
         val playableQueue = if (shuffle) queue.shuffled() else queue
         playableQueue.firstOrNull()?.let { first ->
-            playerConnection.play(first, playableQueue)
+            if (!playerConnection.play(first, playableQueue)) {
+                _uiState.update { it.copy(errorMessage = playerConnection.lastCommandError ?: "歌单播放请求未被接受，请稍后重试") }
+            }
         }
     }
 
@@ -510,6 +522,29 @@ class PlaylistViewModel(
         val playlistId: String,
         val mediaIds: List<String>,
     )
+}
+
+internal fun MainUiState.playlistCleanupBlockedReason(playlist: UserPlaylist?): String? =
+    when {
+        !permissionChecked || isManagingAuthorizedFolders -> "正在核对读取授权，暂不能清理"
+        authorizedFolders.any { !it.isAvailable } || authorizedFolderError != null ->
+            "目录授权异常，请恢复授权并刷新音乐库后再清理"
+        !hasLibraryAccess -> "请先授予音乐或目录读取权限并刷新音乐库"
+        isLoading -> "正在扫描音乐库，请等待扫描完成后再清理"
+        errorMessage != null || libraryWarnings.isNotEmpty() ->
+            "音乐库读取不完整，请解决扫描问题并刷新后再清理"
+        !libraryScanComplete -> "音乐库尚未完成扫描，请刷新音乐库后再清理"
+        // Local playlists use non-negative MediaStore IDs and negative document IDs.
+        !hasAudioPermission && playlist?.mediaIds?.any { !it.startsWith('-') } == true ->
+            "歌单中有系统媒体库歌曲，请恢复音乐读取权限后再清理"
+        !hasAuthorizedFolderAccess && playlist?.mediaIds?.any { it.startsWith('-') } == true ->
+            "歌单中有来自授权目录的歌曲，请恢复目录授权后再清理"
+        else -> null
+    }
+
+internal fun missingPlaylistIds(mediaIds: List<String>, librarySongs: List<Song>): Set<String> {
+    val available = librarySongs.mapTo(hashSetOf()) { it.id.toString() }
+    return mediaIds.filterNotTo(linkedSetOf(), available::contains)
 }
 
 private fun buildImportSuccessMessage(result: PlaylistImportResult): String =

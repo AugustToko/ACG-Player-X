@@ -38,6 +38,7 @@ class SourceModelsTest {
             "https://$firstSource/123",
             "acg-source://user@$firstSource/123",
             "acg-source://$firstSource:443/123",
+            "acg-source://$firstSource:/123",
             "acg-source://$firstSource/123?source=other",
             "acg-source://$firstSource/123#other",
             "acg-source://$firstSource/a/b",

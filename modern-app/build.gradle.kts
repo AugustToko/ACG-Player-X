@@ -12,8 +12,8 @@ android {
         applicationId = "top.geek_studio.chenlongcould.musicplayer"
         minSdk = 23
         targetSdk = 37
-        versionCode = 222
-        versionName = "2.0.0-alpha23"
+        versionCode = 223
+        versionName = "2.0.0-alpha24"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
@@ -38,6 +38,9 @@ android {
             buildConfigField("boolean", "BENCHMARK_FIXTURES_ENABLED", "true")
         }
     }
+
+    // AndroidX wires release and benchmarkRelease automatically. CI targets our custom benchmark build.
+    sourceSets.getByName("benchmark").baselineProfiles.directories.add("src/main/generated/baselineProfiles")
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

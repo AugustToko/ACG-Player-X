@@ -20,6 +20,12 @@ internal class PlaybackAnalyticsSampler {
         lastRecordedPlayingMediaId = null
     }
 
+    /** A final stop is evidence for the last known generation only, even if storage is busy. */
+    fun finish(sample: PlaybackProgressSample): PlaybackAnalyticsBatch? {
+        val sampledGeneration = generation ?: return null
+        return sample(sample.copy(isPlaying = false), sampledGeneration)
+    }
+
     fun sample(
         sample: PlaybackProgressSample,
         currentGeneration: ListeningDataGeneration,

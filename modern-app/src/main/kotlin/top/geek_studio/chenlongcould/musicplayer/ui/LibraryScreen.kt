@@ -14,19 +14,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ListItem
@@ -48,8 +48,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -60,6 +60,8 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import top.geek_studio.chenlongcould.musicplayer.data.LibraryPreferences
+import top.geek_studio.chenlongcould.musicplayer.data.LibrarySortOrder
 import top.geek_studio.chenlongcould.musicplayer.data.displayMusicFolderPath
 import top.geek_studio.chenlongcould.musicplayer.data.isAuthorizedFolderPath
 import top.geek_studio.chenlongcould.musicplayer.data.progressPercent
@@ -72,13 +74,12 @@ import top.geek_studio.chenlongcould.musicplayer.ui.components.formatDuration
 @Composable
 fun LibraryScreen(
     state: MainUiState,
-    notificationPermissionRequired: Boolean,
     onRequestPermission: () -> Unit,
-    onRequestNotificationPermission: () -> Unit,
     onAddAuthorizedFolder: () -> Unit,
     onRefresh: () -> Unit,
     onQueryChange: (String) -> Unit,
     onSectionChange: (LibrarySection) -> Unit,
+    onPreferencesChange: (LibraryPreferences) -> Unit,
     onClearCollectionFilter: () -> Unit,
     onPlaySong: (Song) -> Unit,
     onToggleFavorite: (Song) -> Unit,
@@ -126,9 +127,12 @@ fun LibraryScreen(
             onSelected = onSectionChange,
         )
 
-        if (notificationPermissionRequired) {
-            NotificationPermissionCard(onRequest = onRequestNotificationPermission)
-        }
+        LibraryPreferencesControls(
+            preferences = state.libraryPreferences,
+            enabled = state.libraryPreferencesReady,
+            onPreferencesChange = onPreferencesChange,
+        )
+
         if (!state.hasAudioPermission && state.hasAuthorizedFolderAccess) {
             MediaPermissionCard(onRequest = onRequestPermission)
         }
@@ -167,7 +171,7 @@ fun LibraryScreen(
                 state.songs.isEmpty() -> {
                     EmptyLibraryState(
                         section = state.section,
-                        hasQuery = state.query.isNotBlank() || state.activeFilter != null,
+                        hasQuery = state.query.isNotBlank() || state.activeFilter != null || state.libraryPreferences.hasRules,
                         libraryIsEmpty = state.totalSongCount == 0,
                         onAddAuthorizedFolder = onAddAuthorizedFolder,
                     )
@@ -190,8 +194,11 @@ fun LibraryScreen(
     }
 }
 
-private fun librarySummary(state: MainUiState): String =
-    when (state.section) {
+private fun librarySummary(state: MainUiState): String {
+    if (state.libraryPreferences.sortOrder != LibrarySortOrder.DEFAULT) {
+        return "显示 ${state.songs.size} / ${state.totalSongCount} 首 · ${state.libraryPreferences.sortOrder.label}"
+    }
+    return when (state.section) {
         LibrarySection.FAVORITES ->
             "收藏 ${state.songs.size} 首 · 总库 ${state.totalSongCount} 首"
 
@@ -229,6 +236,7 @@ private fun librarySummary(state: MainUiState): String =
                 else -> "${state.totalSongCount} 首本地音乐"
             }
     }
+}
 
 @Composable
 private fun LibrarySearchField(
@@ -924,20 +932,10 @@ private fun CollectionList(
 }
 
 @Composable
-private fun NotificationPermissionCard(onRequest: () -> Unit) {
-    PermissionHintCard(
-        title = "允许播放通知",
-        message = "用于后台播放时显示系统媒体控件。",
-        action = "授权",
-        onAction = onRequest,
-    )
-}
-
-@Composable
 private fun MediaPermissionCard(onRequest: () -> Unit) {
     PermissionHintCard(
         title = "当前仅显示授权目录",
-        message = "授予音乐权限后，还会合并系统 MediaStore 中的歌曲。",
+        message = "授予音乐权限后，还会显示系统音乐库中的歌曲。",
         action = "授予权限",
         onAction = onRequest,
     )

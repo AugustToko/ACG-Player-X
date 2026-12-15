@@ -67,7 +67,7 @@ fun ListeningStatisticsCard(modifier: Modifier = Modifier) {
 
     // Readiness comes from a completed scan, not from equality with a possibly stale count.
     val hasCompleteLibraryMetadata = statisticsState.hasLibraryMetadata && !statisticsState.isRefreshingLibraryMetadata
-    val statisticsSongs = if (hasCompleteLibraryMetadata) statisticsState.librarySongs else mainState.songs
+    val statisticsSongs = if (hasCompleteLibraryMetadata) statisticsState.librarySongs else mainState.librarySongs
     val snapshot = remember(statisticsSongs, mainState.playbackStats) {
         buildPlaybackStatisticsSnapshot(songs = statisticsSongs, playbackStats = mainState.playbackStats)
     }

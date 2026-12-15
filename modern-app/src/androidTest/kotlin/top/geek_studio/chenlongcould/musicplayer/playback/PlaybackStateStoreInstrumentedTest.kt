@@ -1,6 +1,7 @@
 package top.geek_studio.chenlongcould.musicplayer.playback
 
 import android.content.Context
+import android.net.Uri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -16,6 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import top.geek_studio.chenlongcould.musicplayer.data.externalAudioItem
 import top.geek_studio.chenlongcould.musicplayer.model.MEDIA_EXTRA_CONTENT_URI
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceLocator
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
@@ -175,6 +177,73 @@ class PlaybackStateStoreInstrumentedTest {
 
         assertNull(PlaybackStateStore(context).restore())
         assertFalse(preferences.contains(QUEUE_KEY))
+    }
+
+    @Test
+    fun transientAudioWithMetadataIsNeverIncludedInTheRestoreQueue() {
+        val item = externalAudioItem(Uri.parse("content://temporary/recording"), "Temporary", null, null)
+        lateinit var snapshot: PlaybackQueueSnapshot
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val player = ExoPlayer.Builder(context).build()
+            try {
+                player.setMediaItem(item)
+                snapshot = player.captureQueueSnapshot().snapshot
+            } finally {
+                player.release()
+            }
+        }
+        assertTrue(snapshot.items.isEmpty())
+        assertTrue(PlaybackStateStore(context).saveQueue(snapshot))
+        assertNull(PlaybackStateStore(context).restore())
+    }
+
+    @Test
+    fun invalidRowsAreSkippedWithoutMovingTheResumePointToAnotherOccurrence() {
+        val store = PlaybackStateStore(context)
+        val prefs = context.getSharedPreferences(PLAYBACK_PREFERENCES_NAME, Context.MODE_PRIVATE)
+        val queue = PlaybackQueueSnapshot(
+            items = listOf(queueItem("1", "First"), queueItem("1", "Second"), queueItem("1", "Third")),
+            currentIndex = 1,
+            positionMs = 12_000L,
+            repeatMode = Player.REPEAT_MODE_ALL,
+            shuffleEnabled = false,
+        )
+        assertTrue(store.saveQueue(queue))
+        val rows = JSONArray(requireNotNull(prefs.getString(QUEUE_KEY, null)))
+        rows.put(0, "malformed")
+        assertTrue(prefs.edit().putString(QUEUE_KEY, rows.toString()).putString("playback_speed", "bad").commit())
+        val restored = requireNotNull(store.restore())
+        assertEquals(2, restored.mediaItems.size)
+        assertEquals(0, restored.currentIndex)
+        assertEquals("Second", restored.mediaItems[0].mediaMetadata.title.toString())
+        assertEquals(12_000L, restored.positionMs)
+        assertEquals(1f, restored.playbackSpeed, 0f)
+
+        rows.getJSONObject(1).put("content_uri", "https://example.invalid/expired?sig=old")
+        assertTrue(prefs.edit().putString(QUEUE_KEY, rows.toString()).commit())
+        val fallback = requireNotNull(store.restore())
+        assertEquals("Third", fallback.mediaItems.single().mediaMetadata.title.toString())
+        assertEquals(0L, fallback.positionMs)
+    }
+
+    @Test
+    fun rawStreamingUrlsAndMismatchedSourceIdentitiesAreRejectedBeforeCommit() {
+        val store = PlaybackStateStore(context)
+        val locator = SourceLocator("c97e8bbb-c7f9-4eb3-90f4-0e563d55292c", "song")
+        val queue = PlaybackQueueSnapshot(
+            items = listOf(queueItem("original", "Saved")),
+            currentIndex = 0,
+            positionMs = 2_000L,
+            repeatMode = Player.REPEAT_MODE_OFF,
+            shuffleEnabled = false,
+        )
+        assertTrue(store.saveQueue(queue))
+        for (uri in listOf("https://example.invalid/audio?sig=signed", locator.uri)) {
+            assertFalse(store.saveQueue(queue.copy(items = listOf(queueItem("wrong", "Invalid").copy(contentUri = uri)))))
+        }
+        val restored = requireNotNull(store.restore())
+        assertEquals("original", restored.mediaItems.single().mediaId)
+        assertEquals(2_000L, restored.positionMs)
     }
 
     private fun queueItem(

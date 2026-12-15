@@ -58,15 +58,17 @@ internal fun parseNeteasePlaylistId(input: String): String {
     val value = input.trim()
     if (value.length > 4_096) throw invalidPlaylistInput()
     if (isNeteasePlaylistId(value)) return value
-    val links = Regex("https?://[^\\s<>\\\"'“”]+").findAll(value).take(2).toList()
-    if (links.size != 1) throw invalidPlaylistInput()
-    val link = links.single().value.trimEnd(')', '）', '。', ',', '，', '；', ';')
+    // Count schemes before finding the end of a link. Two URLs pasted with only a comma
+    // between them must not become one URL with the second hidden in an unrelated query field.
+    val start = PLAYLIST_LINK_SCHEME.findAll(value).singleOrNull()?.range?.first ?: throw invalidPlaylistInput()
+    val link = value.substring(start).takeWhile { !it.isWhitespace() && it !in "<>\"'“”" }
+        .trimEnd(')', '）', '。', ',', '，', '；', ';')
     val uri = runCatching { URI(link) }.getOrNull() ?: throw invalidPlaylistInput()
     val host = uri.host?.lowercase(Locale.ROOT)
     if (
         host !in setOf("music.163.com", "y.music.163.com", "m.music.163.com") ||
-        uri.rawUserInfo != null || uri.port != -1 ||
-        uri.scheme !in setOf("https", "http")
+        !uri.rawAuthority.equals(host, ignoreCase = true) ||
+        uri.rawUserInfo != null || uri.port != -1
     ) throw invalidPlaylistInput()
 
     val route = if (uri.rawFragment?.startsWith("/playlist?") == true) {
@@ -90,6 +92,8 @@ internal fun parseNeteasePlaylistId(input: String): String {
 
 internal fun isNeteasePlaylistId(value: String): Boolean =
     value.length in 1..20 && value[0] in '1'..'9' && value.all { it in '0'..'9' }
+
+private val PLAYLIST_LINK_SCHEME = Regex("https?://", RegexOption.IGNORE_CASE)
 
 private fun invalidPlaylistInput() = SourceException(
     SourceErrorKind.CONFIGURATION,

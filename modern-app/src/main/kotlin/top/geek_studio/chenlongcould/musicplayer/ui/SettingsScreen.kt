@@ -2,6 +2,8 @@ package top.geek_studio.chenlongcould.musicplayer.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,16 +23,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import top.geek_studio.chenlongcould.musicplayer.BuildConfig
 import top.geek_studio.chenlongcould.musicplayer.data.AuthorizedFolder
 import top.geek_studio.chenlongcould.musicplayer.data.ThemeMode
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     themeMode: ThemeMode,
-    notificationPermissionRequired: Boolean,
     authorizedFolders: List<AuthorizedFolder>,
     libraryWarnings: List<String>,
     authorizedFolderError: String?,
@@ -41,7 +43,6 @@ fun SettingsScreen(
     recentSongCount: Int,
     playlistCount: Int,
     onThemeModeChange: (ThemeMode) -> Unit,
-    onRequestNotificationPermission: () -> Unit,
     onAddAuthorizedFolder: () -> Unit,
     onRemoveAuthorizedFolder: (String) -> Unit,
     onRefreshLibrary: () -> Unit,
@@ -69,7 +70,7 @@ fun SettingsScreen(
                     title = "外观",
                     subtitle = "跟随系统动态配色，并保留明确的亮色与深色模式。",
                 ) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -95,7 +96,7 @@ fun SettingsScreen(
             item {
                 SettingsCard(
                     title = "音乐来源",
-                    subtitle = "SAF 授权目录不需要完整媒体权限，可读取 MediaStore 未索引的音乐。",
+                    subtitle = "添加文件夹即可读取其中的音乐，也可以授权访问系统音乐库。",
                 ) {
                     StatusItem("系统媒体库", "$mediaStoreSongCount 首")
                     StatusItem("授权目录", "${authorizedFolders.size} 个 · $authorizedFolderSongCount 首")
@@ -153,12 +154,12 @@ fun SettingsScreen(
 
             item {
                 SettingsCard(
-                    title = "播放核心",
-                    subtitle = "Media3 ExoPlayer + MediaSessionService",
+                    title = "播放与音乐资料",
+                    subtitle = "后台收听、播放队列与个人音乐资料。",
                 ) {
                     StatusItem("后台播放", "已启用")
                     StatusItem("系统媒体控件", "已启用")
-                    StatusItem("耳机与蓝牙控制", "由 MediaSession 接管")
+                    StatusItem("耳机与蓝牙控制", "连接设备后可用")
                     StatusItem("音频焦点", "自动管理")
                     StatusItem("队列与进度恢复", "已启用")
                     StatusItem("可视化播放队列", "已启用")
@@ -167,15 +168,9 @@ fun SettingsScreen(
                     StatusItem("最近播放", "$recentSongCount 条")
                     StatusItem("自定义歌单", "$playlistCount 个")
                     StatusItem("M3U / M3U8 互操作", "已启用")
-                    StatusItem(
-                        "播放通知权限",
-                        if (notificationPermissionRequired) "未授予" else "已就绪",
-                    )
-                    if (notificationPermissionRequired) {
-                        TextButton(onClick = onRequestNotificationPermission) {
-                            Text("授予通知权限")
-                        }
-                    }
+                    StatusItem("睡眠定时", "播放页设置")
+                    StatusItem("系统音效", "播放页打开")
+
                 }
             }
 
@@ -185,40 +180,11 @@ fun SettingsScreen(
 
             item {
                 SettingsCard(
-                    title = "Compose 迁移状态",
-                    subtitle = "新 UI 已脱离旧 Fragment 与 XML 页面栈。",
-                ) {
-                    StatusItem("本地音乐库", "Compose")
-                    StatusItem("歌曲 / 专辑 / 艺术家", "已迁移")
-                    StatusItem("MediaStore 文件夹浏览", "已迁移")
-                    StatusItem("SAF 授权目录", "已迁移")
-                    StatusItem("真实与内嵌封面", "已迁移")
-                    StatusItem("媒体库自动刷新", "已迁移")
-                    StatusItem("播放状态恢复", "已迁移")
-                    StatusItem("同步 LRC 歌词", "已迁移")
-                    StatusItem("播放队列编辑", "已迁移")
-                    StatusItem("自定义歌单", "已迁移")
-                    StatusItem("歌单批量编辑与撤销", "已迁移")
-                    StatusItem("歌单长按拖拽排序", "已迁移")
-                    StatusItem("M3U / M3U8 导入导出", "已迁移")
-                    StatusItem("M3U 导入预览与手工映射", "已迁移")
-                    StatusItem("收藏与最近播放", "已迁移")
-                    StatusItem("新添加 / 常听 / 未播放", "已迁移")
-                    StatusItem("近 7 天 / 继续听 / 已听完 / 长音频", "已迁移")
-                    StatusItem("统计导出与隐私清理", "已迁移")
-                    StatusItem("桌面长按快捷入口", "4 个")
-                    StatusItem("Glance 桌面播放小组件", "已迁移")
-                    StatusItem("Live2D / 标签编辑", "待兼容迁移")
-                }
-            }
-
-            item {
-                SettingsCard(
                     title = "关于",
                     subtitle = "ACG Player X ${BuildConfig.VERSION_NAME}",
                 ) {
                     Text(
-                        text = "这是 2.0 Compose 重写分支。旧源码保留在仓库 app/ 目录，仅作为功能迁移参考，不参与构建。",
+                        text = "收藏、歌单、歌词与收听统计保存在本机。在线音乐只连接你配置的音乐服务；移除音乐目录不会删除音频文件。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -313,14 +279,17 @@ private fun StatusItem(
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
             text = label,
+            modifier = Modifier.weight(1f),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
             text = value,
+            modifier = Modifier.weight(1f),
+            textAlign = TextAlign.End,
             fontWeight = FontWeight.Medium,
         )
     }

@@ -61,6 +61,34 @@ class EmbeddedLyricsExtractorTest {
     }
 
     @Test
+    fun `keeps a verse after a line break in the last synchronized fragment`() {
+        val payload = ByteArrayOutputStream().use { bytes ->
+            DataOutputStream(bytes).use { output ->
+                output.write(byteArrayOf(3, 101, 110, 103, 2, 1, 0))
+                writeSyltEntry(output, "First", 500)
+                writeSyltEntry(output, " verse\r\nSecond verse", 2_000)
+            }
+            bytes.toByteArray()
+        }
+
+        val parsed = extract(id3v24(id3v24Frame("SYLT", payload)))?.parsed
+        assertEquals(listOf(LyricLine(500, "First verse"), LyricLine(2_000, "Second verse")), parsed?.lines)
+    }
+
+    @Test
+    fun `v24 frame boundaries include unsynchronization bytes before the lyrics`() {
+        val picture = id3v24Frame("APIC", byteArrayOf(0, -1, 0, -32, 0)).apply { this[9] = 2 }
+        val lyrics = id3v24Frame(
+            "USLT",
+            byteArrayOf(0) + "eng".toByteArray() + byteArrayOf(0) +
+                "[00:01]A".toByteArray() + byteArrayOf(-1, 0, -32),
+        ).apply { this[9] = 2 }
+        val tag = id3v24(picture, lyrics).apply { this[5] = 0x80.toByte() }
+
+        assertEquals(listOf(LyricLine(1_000, "Aÿà")), extract(tag)?.parsed?.lines)
+    }
+
+    @Test
     fun `reads synchronized FLAC Vorbis comment`() {
         val result =
             extract(

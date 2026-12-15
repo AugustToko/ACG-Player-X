@@ -3,122 +3,43 @@ package top.geek_studio.chenlongcould.musicplayer.ui
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.MediaItem
 import java.util.concurrent.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.geek_studio.chenlongcould.musicplayer.data.AuthorizedFolder
 import top.geek_studio.chenlongcould.musicplayer.data.AuthorizedFolderRepository
+import top.geek_studio.chenlongcould.musicplayer.data.LibraryPreferences
 import top.geek_studio.chenlongcould.musicplayer.data.LibraryStateRepository
 import top.geek_studio.chenlongcould.musicplayer.data.MusicRepository
-import top.geek_studio.chenlongcould.musicplayer.data.PlaybackStats
 import top.geek_studio.chenlongcould.musicplayer.data.SettingsRepository
 import top.geek_studio.chenlongcould.musicplayer.data.ThemeMode
-import top.geek_studio.chenlongcould.musicplayer.data.isInProgress
-import top.geek_studio.chenlongcould.musicplayer.data.resolveCompletedSongs
-import top.geek_studio.chenlongcould.musicplayer.data.resolveInProgressSongs
-import top.geek_studio.chenlongcould.musicplayer.data.resolveLongFormSongs
-import top.geek_studio.chenlongcould.musicplayer.data.resolveMostPlayedSongs
-import top.geek_studio.chenlongcould.musicplayer.data.resolveRecentSongs
-import top.geek_studio.chenlongcould.musicplayer.data.resolveRecentlyAddedSongs
-import top.geek_studio.chenlongcould.musicplayer.data.resolveRecentlyPlayedWithin
-import top.geek_studio.chenlongcould.musicplayer.data.resolveUnplayedSongs
-import top.geek_studio.chenlongcould.musicplayer.data.saturatingAdd
 import top.geek_studio.chenlongcould.musicplayer.lyrics.LyricsRepository
 import top.geek_studio.chenlongcould.musicplayer.lyrics.LyricsSource
 import top.geek_studio.chenlongcould.musicplayer.lyrics.LyricsUiState
 import top.geek_studio.chenlongcould.musicplayer.model.Song
-import top.geek_studio.chenlongcould.musicplayer.playback.PlaybackUiState
 import top.geek_studio.chenlongcould.musicplayer.playback.PlayerConnection
 import top.geek_studio.chenlongcould.musicplayer.playback.PreparedSourcePlaylistQueue
 import top.geek_studio.chenlongcould.musicplayer.playback.toMediaItem
-import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
+import top.geek_studio.chenlongcould.musicplayer.shortcuts.AppShortcuts
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceErrorKind
 import top.geek_studio.chenlongcould.musicplayer.sources.SourceException
-import top.geek_studio.chenlongcould.musicplayer.shortcuts.AppShortcuts
+import top.geek_studio.chenlongcould.musicplayer.sources.SourceTrack
 
-enum class AppDestination {
-    LIBRARY,
-    SOURCES,
-    NOW_PLAYING,
-    SETTINGS,
-}
-
-enum class LibrarySection {
-    SONGS,
-    FAVORITES,
-    RECENT,
-    RECENT_WEEK,
-    RECENTLY_ADDED,
-    MOST_PLAYED,
-    IN_PROGRESS,
-    COMPLETED,
-    LONG_FORM,
-    UNPLAYED,
-    ALBUMS,
-    ARTISTS,
-    FOLDERS,
-}
-
-enum class CollectionType {
-    ALBUM,
-    ARTIST,
-    FOLDER,
-}
-
-data class CollectionFilter(
-    val type: CollectionType,
-    val value: String,
-    val label: String = value,
-)
-
-data class MainUiState(
-    val destination: AppDestination = AppDestination.LIBRARY,
-    val songs: List<Song> = emptyList(),
-    val totalSongCount: Int = 0,
-    val mediaStoreSongCount: Int = 0,
-    val authorizedFolderSongCount: Int = 0,
-    val favoriteMediaIds: Set<String> = emptySet(),
-    val recentMediaIds: List<String> = emptyList(),
-    val playbackStats: Map<String, PlaybackStats> = emptyMap(),
-    val playedSongCount: Int = 0,
-    val unplayedSongCount: Int = 0,
-    val inProgressSongCount: Int = 0,
-    val completedSongCount: Int = 0,
-    val totalPlayCount: Long = 0L,
-    val totalCompletedCount: Long = 0L,
-    val totalListenTimeMs: Long = 0L,
-    val query: String = "",
-    val section: LibrarySection = LibrarySection.SONGS,
-    val activeFilter: CollectionFilter? = null,
-    val permissionChecked: Boolean = false,
-    val hasAudioPermission: Boolean = false,
-    val authorizedFolders: List<AuthorizedFolder> = emptyList(),
-    val libraryWarnings: List<String> = emptyList(),
-    val authorizedFolderError: String? = null,
-    val isManagingAuthorizedFolders: Boolean = false,
-    val isLoading: Boolean = false,
-    val errorMessage: String? = null,
-    val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val playback: PlaybackUiState = PlaybackUiState(),
-    val lyrics: LyricsUiState = LyricsUiState(),
-) {
-    val hasAuthorizedFolderAccess: Boolean
-        get() = authorizedFolders.any(AuthorizedFolder::isAvailable)
-
-    val hasLibraryAccess: Boolean
-        get() = hasAudioPermission || hasAuthorizedFolderAccess
-}
-
-class MainViewModel(
+class MainViewModel @JvmOverloads constructor(
     application: Application,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle(),
 ) : AndroidViewModel(application) {
     private val musicRepository = MusicRepository(application)
     private val authorizedFolderRepository = AuthorizedFolderRepository(application)
@@ -127,7 +48,7 @@ class MainViewModel(
     private val lyricsRepository = LyricsRepository(application)
     private val playerConnection = PlayerConnection(application, viewModelScope)
 
-    private val _uiState = MutableStateFlow(MainUiState())
+    private val _uiState = MutableStateFlow(restoreMainNavigation(savedStateHandle))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var library: List<Song> = emptyList()
@@ -139,8 +60,20 @@ class MainViewModel(
     private var lyricsJob: Job? = null
     private var folderJob: Job? = null
     private var filteringJob: Job? = null
+    private val libraryPreferencesEditor = LibraryPreferencesEditor(
+        scope = viewModelScope,
+        load = { settingsRepository.libraryPreferences.first() },
+        save = settingsRepository::setLibraryPreferences,
+        onChange = { preferences ->
+            _uiState.update { it.copy(libraryPreferences = preferences) }
+            publishFilteredLibrary()
+        },
+        onReady = { _uiState.update { it.copy(libraryPreferencesReady = true) } },
+        onError = { message -> _uiState.update { it.copy(actionError = message) } },
+    )
 
     init {
+        libraryPreferencesEditor.load()
         viewModelScope.launch {
             settingsRepository.themeMode.collect { mode ->
                 _uiState.update { it.copy(themeMode = mode) }
@@ -175,7 +108,6 @@ class MainViewModel(
                 _uiState.update {
                     it.copy(
                         authorizedFolders = folders,
-                        isManagingAuthorizedFolders = false,
                     )
                 }
 
@@ -205,6 +137,16 @@ class MainViewModel(
 
     fun navigateTo(destination: AppDestination) {
         _uiState.update { it.copy(destination = destination) }
+        persistNavigation()
+    }
+
+    internal fun playExternalAudio(item: MediaItem): Boolean {
+        if (!playerConnection.playMediaItems(listOf(item))) return false
+        _uiState.update {
+            it.copy(destination = AppDestination.NOW_PLAYING, externalAudioLaunch = it.externalAudioLaunch + 1L)
+        }
+        persistNavigation()
+        return true
     }
 
     fun handleShortcutAction(action: String?) {
@@ -225,6 +167,7 @@ class MainViewModel(
                 activeFilter = null,
             )
         }
+        persistNavigation()
         publishFilteredLibrary()
     }
 
@@ -245,7 +188,7 @@ class MainViewModel(
         }
 
         if (_uiState.value.hasLibraryAccess) {
-            if (permissionChanged || !hasLoadedLibrary) {
+            if (permissionChanged || (!hasLoadedLibrary && loadJob?.isActive != true)) {
                 loadLibrary(
                     showLoading = true,
                     refreshAuthorizedFolders = false,
@@ -257,11 +200,15 @@ class MainViewModel(
     }
 
     fun refreshLibrary() {
+        libraryPreferencesEditor.load()
+        authorizedFolderRepository.refreshAvailability()
         loadLibrary(
             showLoading = true,
             refreshAuthorizedFolders = true,
         )
     }
+
+    fun refreshAuthorizedFolderAccess() = authorizedFolderRepository.refreshAvailability()
 
     fun addAuthorizedFolder(uri: Uri) {
         folderJob?.cancel()
@@ -285,6 +232,8 @@ class MainViewModel(
                                 throwable.localizedMessage ?: "目录授权失败",
                         )
                     }
+                } finally {
+                    if (isActive) _uiState.update { it.copy(isManagingAuthorizedFolders = false) }
                 }
             }
     }
@@ -311,6 +260,8 @@ class MainViewModel(
                                 throwable.localizedMessage ?: "移除目录失败",
                         )
                     }
+                } finally {
+                    if (isActive) _uiState.update { it.copy(isManagingAuthorizedFolders = false) }
                 }
             }
     }
@@ -320,7 +271,8 @@ class MainViewModel(
     }
 
     fun updateQuery(query: String) {
-        _uiState.update { it.copy(query = query) }
+        _uiState.update { it.copy(query = query.take(MAX_SAVED_QUERY_LENGTH)) }
+        persistNavigation()
         publishFilteredLibrary(debounce = true)
     }
 
@@ -331,6 +283,7 @@ class MainViewModel(
                 activeFilter = if (section == LibrarySection.SONGS) it.activeFilter else null,
             )
         }
+        persistNavigation()
         publishFilteredLibrary()
     }
 
@@ -351,38 +304,62 @@ class MainViewModel(
 
     fun clearCollectionFilter() {
         _uiState.update { it.copy(activeFilter = null) }
+        persistNavigation()
         publishFilteredLibrary()
     }
 
     fun toggleFavorite(song: Song) {
-        viewModelScope.launch {
+        performLibraryAction("收藏更新失败，请重试") {
             libraryStateRepository.toggleFavorite(song.id.toString())
         }
     }
 
     fun clearRecentHistory() {
-        viewModelScope.launch {
+        performLibraryAction("最近播放记录清除失败，请重试") {
             libraryStateRepository.clearRecent()
         }
     }
 
-    fun play(song: Song) {
-        val visibleQueue = _uiState.value.songs.ifEmpty { library }
-        playerConnection.play(song, visibleQueue)
+    fun play(song: Song): Boolean {
+        val state = _uiState.value
+        val accepted = playerConnection.play(
+            song = song,
+            queue = state.songs.ifEmpty { library },
+            startPositionMs = state.libraryStartPositionMs(song),
+        )
+        if (!accepted) {
+            _uiState.update {
+                it.copy(actionError = playerConnection.lastCommandError ?: "播放服务暂时无法接收曲目，请稍后重试")
+            }
+        }
+        return accepted
     }
 
     fun playSourceTrack(track: SourceTrack, queue: List<SourceTrack>) {
         val index = queue.indexOfFirst { it.sourceId == track.sourceId && it.id == track.id }
-        if (index >= 0) {
+        val accepted = if (index >= 0) {
             playerConnection.playMediaItems(queue.map(SourceTrack::toMediaItem), index)
         } else {
             playerConnection.playMediaItems(listOf(track.toMediaItem()))
         }
-        navigateTo(AppDestination.NOW_PLAYING)
+        if (accepted) {
+            navigateTo(AppDestination.NOW_PLAYING)
+        } else {
+            _uiState.update {
+                it.copy(actionError = playerConnection.lastCommandError ?: "播放服务暂时无法接收曲目，请稍后重试")
+            }
+        }
     }
 
-    fun enqueueSourceTrack(track: SourceTrack, playNext: Boolean) =
-        playerConnection.enqueueMediaItem(track.toMediaItem(), playNext)
+    fun enqueueSourceTrack(track: SourceTrack, playNext: Boolean): Boolean {
+        val accepted = playerConnection.enqueueMediaItems(listOf(track.toMediaItem()), playNext)
+        if (!accepted) {
+            _uiState.update {
+                it.copy(actionError = playerConnection.lastCommandError ?: "曲目加入队列失败，请稍后重试")
+            }
+        }
+        return accepted
+    }
 
     fun playSourcePlaylist(queue: PreparedSourcePlaylistQueue) {
         if (queue.size == 0) return
@@ -402,6 +379,14 @@ class MainViewModel(
     }
 
     fun setPlaybackSpeed(speed: Float) = playerConnection.setPlaybackSpeed(speed)
+
+    fun setSleepTimer(minutes: Int) { playerConnection.setSleepTimer(minutes) }
+
+    fun stopAfterCurrentTrack() { playerConnection.stopAfterCurrentTrack() }
+
+    fun cancelSleepTimer() { playerConnection.cancelSleepTimer() }
+
+    fun clearSleepTimerError() { playerConnection.clearSleepTimerError() }
 
     fun retryPlayback() = playerConnection.retryPlayback()
 
@@ -428,8 +413,12 @@ class MainViewModel(
 
     fun clearQueue() = playerConnection.clearQueue()
 
-    fun importLyrics(uri: Uri) {
-        val mediaId = _uiState.value.playback.mediaId ?: return
+    fun importLyrics(uri: Uri, mediaId: String?) {
+        // Playback can advance while the document picker is on top of the activity.
+        if (mediaId.isNullOrBlank() || mediaId != _uiState.value.playback.mediaId) {
+            _uiState.update { it.copy(actionError = "当前歌曲已变化，请重新选择歌词文件") }
+            return
+        }
         lyricsJob?.cancel()
         lyricsJob =
             viewModelScope.launch {
@@ -522,6 +511,7 @@ class MainViewModel(
         lyricsJob?.cancel()
         lyricsJob =
             viewModelScope.launch {
+                var deleted = false
                 _uiState.update { state ->
                     if (state.playback.mediaId == mediaId) state.copy(
                         lyrics = state.lyrics.copy(isLoading = true, errorMessage = null),
@@ -529,6 +519,7 @@ class MainViewModel(
                 }
                 try {
                     lyricsRepository.delete(mediaId)
+                    deleted = true
                     val resolved = lyricsRepository.resolve(mediaId, mediaUri)
                     val userOffsetMs = lyricsRepository.getUserOffsetMs(mediaId)
                     _uiState.update { state ->
@@ -552,11 +543,18 @@ class MainViewModel(
                 } catch (failure: Exception) {
                     _uiState.update { state ->
                         if (state.playback.mediaId == mediaId && state.playback.mediaUri == mediaUri) {
-                            state.copy(lyrics = LyricsUiState(
-                                mediaId = mediaId,
-                                userOffsetMs = lyricsRepository.getUserOffsetMs(mediaId),
-                                errorMessage = "歌词回退失败，请检查音乐源或重新导入 LRC",
-                            ))
+                            if (deleted) {
+                                state.copy(lyrics = LyricsUiState(
+                                    mediaId = mediaId,
+                                    userOffsetMs = lyricsRepository.getUserOffsetMs(mediaId),
+                                    errorMessage = "歌词回退失败，请检查音乐源或重新导入 LRC",
+                                ))
+                            } else {
+                                state.copy(lyrics = currentState.lyrics.copy(
+                                    isLoading = false,
+                                    errorMessage = "歌词删除失败，原有歌词已保留，请重试",
+                                ))
+                            }
                         } else state
                     }
                 }
@@ -564,8 +562,28 @@ class MainViewModel(
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        viewModelScope.launch {
+        performLibraryAction("外观设置保存失败，请重试") {
             settingsRepository.setThemeMode(mode)
+        }
+    }
+
+    fun setLibraryPreferences(preferences: LibraryPreferences) {
+        libraryPreferencesEditor.update(preferences)
+    }
+
+    fun clearActionError(message: String) {
+        _uiState.update { if (it.actionError == message) it.copy(actionError = null) else it }
+    }
+
+    private fun performLibraryAction(message: String, action: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _uiState.update { it.copy(actionError = message) }
+            }
         }
     }
 
@@ -596,6 +614,7 @@ class MainViewModel(
                 activeFilter = CollectionFilter(type = type, value = value, label = label),
             )
         }
+        persistNavigation()
         publishFilteredLibrary()
     }
 
@@ -610,6 +629,7 @@ class MainViewModel(
         }
 
         loadJob?.cancel()
+        _uiState.update { it.copy(libraryScanComplete = false) }
         loadJob =
             viewModelScope.launch {
                 if (showLoading) {
@@ -628,6 +648,8 @@ class MainViewModel(
                     publishFilteredLibrary()
                     _uiState.update {
                         it.copy(
+                            librarySongs = result.songs,
+                            libraryScanComplete = true,
                             isLoading = false,
                             errorMessage = null,
                             mediaStoreSongCount = result.mediaStoreSongCount,
@@ -656,6 +678,8 @@ class MainViewModel(
         _uiState.update {
             it.copy(
                 songs = emptyList(),
+                librarySongs = emptyList(),
+                libraryScanComplete = false,
                 totalSongCount = 0,
                 mediaStoreSongCount = 0,
                 authorizedFolderSongCount = 0,
@@ -766,98 +790,13 @@ class MainViewModel(
         filteringJob = viewModelScope.launch {
             if (debounce) delay(180L)
             val filtered = withContext(Dispatchers.Default) {
-                val sectionSongs =
-                    when (current.section) {
-                        LibrarySection.FAVORITES ->
-                            library.filter { it.id.toString() in current.favoriteMediaIds }
-
-                        LibrarySection.RECENT ->
-                            resolveRecentSongs(
-                                songs = library,
-                                recentMediaIds = current.recentMediaIds,
-                            )
-
-                        LibrarySection.RECENT_WEEK ->
-                            resolveRecentlyPlayedWithin(
-                                songs = library,
-                                playbackStats = current.playbackStats,
-                                nowMs = System.currentTimeMillis(),
-                            )
-
-                        LibrarySection.RECENTLY_ADDED ->
-                            resolveRecentlyAddedSongs(library)
-
-                        LibrarySection.MOST_PLAYED ->
-                            resolveMostPlayedSongs(
-                                songs = library,
-                                playbackStats = current.playbackStats,
-                            )
-
-                        LibrarySection.IN_PROGRESS ->
-                            resolveInProgressSongs(
-                                songs = library,
-                                playbackStats = current.playbackStats,
-                            )
-
-                        LibrarySection.COMPLETED ->
-                            resolveCompletedSongs(
-                                songs = library,
-                                playbackStats = current.playbackStats,
-                            )
-
-                        LibrarySection.LONG_FORM ->
-                            resolveLongFormSongs(library)
-
-                        LibrarySection.UNPLAYED ->
-                            resolveUnplayedSongs(
-                                songs = library,
-                                playbackStats = current.playbackStats,
-                            )
-
-                        else ->
-                            when (val filter = current.activeFilter) {
-                                null -> library
-                                else ->
-                                    library.filter { song ->
-                                        when (filter.type) {
-                                            CollectionType.ALBUM -> song.album == filter.value
-                                            CollectionType.ARTIST -> song.artist == filter.value
-                                            CollectionType.FOLDER -> song.folderPath == filter.value
-                                        }
-                                    }
-                            }
-                    }
-                val visibleSongs = filterSongs(sectionSongs, current.query)
-                val availableStats =
-                    library.mapNotNull { song ->
-                        current.playbackStats[song.id.toString()]
-                    }
-                val playedSongCount = availableStats.count { it.playCount > 0 }
-                val totalPlayCount = availableStats.sumOf { it.playCount.toLong() }
-                val completedSongCount = availableStats.count { it.completedCount > 0 }
-                val totalCompletedCount = availableStats.sumOf { it.completedCount.toLong() }
-                val inProgressSongCount = availableStats.count(PlaybackStats::isInProgress)
-                val totalListenTimeMs =
-                    availableStats.fold(0L) { total, stats ->
-                        saturatingAdd(total, stats.totalListenTimeMs)
-                    }
-
-                current.copy(
-                    songs = visibleSongs,
-                    totalSongCount = library.size,
-                    playedSongCount = playedSongCount,
-                    unplayedSongCount = (library.size - playedSongCount).coerceAtLeast(0),
-                    inProgressSongCount = inProgressSongCount,
-                    completedSongCount = completedSongCount,
-                    totalPlayCount = totalPlayCount,
-                    totalCompletedCount = totalCompletedCount,
-                    totalListenTimeMs = totalListenTimeMs,
-                )
+                deriveLibraryState(library, current, System.currentTimeMillis())
             }
             // Copy only derived library fields: newer playback/lyrics/UI state must not be replaced.
             _uiState.update {
                 it.copy(
                     songs = filtered.songs,
+                    librarySongs = filtered.librarySongs,
                     totalSongCount = filtered.totalSongCount,
                     playedSongCount = filtered.playedSongCount,
                     unplayedSongCount = filtered.unplayedSongCount,
@@ -870,6 +809,8 @@ class MainViewModel(
             }
         }
     }
+
+    private fun persistNavigation() = saveMainNavigation(savedStateHandle, _uiState.value)
 
     private fun List<AuthorizedFolder>.folderSignature(): List<Pair<String, Boolean>> =
         map { it.uriString to it.isAvailable }
